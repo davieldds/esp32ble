@@ -357,6 +357,8 @@ private struct ElementRow: View {
                 status
             case "setting", "live":
                 editor.disabled(!canEdit)
+            case "action" where item.inputs?.isEmpty == false:
+                ActionInputForm(bluetooth: bluetooth, item: item, canSubmit: canEdit)
             case "action":
                 Button(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle")) {
                     Task { await bluetooth.invoke(item.label, parameters: ActionParameters(action: item.id)) }
@@ -367,7 +369,7 @@ private struct ElementRow: View {
             default:
                 EmptyView()
             }
-            if let help = item.help {
+            if item.inputs?.isEmpty != false, let help = item.help {
                 Text(help).font(.footnote).foregroundStyle(.secondary)
             }
             if let error = fieldError(item, bluetooth: bluetooth) ?? bluetooth.fields[item.id] {
@@ -493,6 +495,80 @@ private struct ElementRow: View {
             get: { if case .text(let text) = value { return text }; return "" },
             set: { bluetooth.updateDraft(.text($0), for: item) }
         )
+    }
+}
+
+private struct ActionInputForm: View {
+    let bluetooth: Bluetooth
+    let item: Item
+    let canSubmit: Bool
+
+    @State private var draft: [String: String] = [:]
+    @State private var errors: [String: String] = [:]
+    @FocusState private var focusedInput: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(item.inputs ?? []) { input in
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField(input.label, text: binding(for: input), axis: input.type == "multiline" ? .vertical : .horizontal)
+                        .focused($focusedInput, equals: input.id)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .disabled(!canSubmit)
+                    if let error = errors[input.id] {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                }
+            }
+
+            Button(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle")) {
+                submit()
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canSubmit)
+        }
+    }
+
+    private func binding(for input: ActionInput) -> Binding<String> {
+        Binding(get: { draft[input.id] ?? "" }, set: {
+            draft[input.id] = $0
+            errors[input.id] = nil
+        })
+    }
+
+    private func submit() {
+        let inputs = item.inputs ?? []
+        let invalid = inputs.compactMap { input in
+            input.validationError(for: draft[input.id] ?? "").map { (input.id, $0) }
+        }
+        errors = Dictionary(uniqueKeysWithValues: invalid)
+        if let first = invalid.first {
+            focusedInput = first.0
+            return
+        }
+
+        let submitted = draft.filter { !$0.value.isEmpty }
+        focusedInput = nil
+        let session = bluetooth.generation
+        Task {
+            let outcome = await bluetooth.invoke(item.label, parameters: ActionParameters(action: item.id, inputs: submitted))
+            guard bluetooth.generation == session else { return }
+            switch outcome {
+            case .completed:
+                draft.removeAll()
+            case .invalidInputs(let fields):
+                let ids = Set(inputs.map(\.id))
+                errors = fields.filter { ids.contains($0.key) }
+                if errors.isEmpty {
+                    bluetooth.enqueue("The device rejected the submitted input.", severity: .error, automatic: false)
+                } else {
+                    focusedInput = inputs.first { errors[$0.id] != nil }?.id
+                }
+            case .failed:
+                break
+            }
+        }
     }
 }
 

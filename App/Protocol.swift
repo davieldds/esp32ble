@@ -59,6 +59,7 @@ struct Item: Decodable, Identifiable {
     let emphasis: String?
     let optional: Bool?
     let mark: String?
+    let inputs: [ActionInput]?
 
     var isSupported: Bool {
         switch kind {
@@ -86,6 +87,10 @@ struct Item: Decodable, Identifiable {
               refreshIntervalMs.map({ $0 > 0 && $0 <= Int(Int32.max) }) != false,
               min.map({ $0.isFinite }) != false, max.map({ $0.isFinite }) != false,
               min == nil || max == nil || min! <= max! else { return false }
+        if let inputs {
+            guard kind == "action", inputs.allSatisfy(\.valid),
+                  Set(inputs.map(\.id)).count == inputs.count else { return false }
+        }
         switch type {
         case "slider", "stepper":
             guard let range, (range.upperBound - range.lowerBound).isFinite else { return false }
@@ -114,6 +119,30 @@ struct Item: Decodable, Identifiable {
     func numericValue(_ number: Double) -> Value {
         if let integer = Int64(exactly: number) { return .integer(integer) }
         return .decimal(number)
+    }
+}
+
+struct ActionInput: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let type: String
+    let maxLength: Int?
+    let required: Bool?
+
+    var valid: Bool {
+        !id.isEmpty && id.utf8.count <= 96 && !label.isEmpty &&
+            (type == "text" || type == "multiline") &&
+            maxLength.map { $0 > 0 } != false
+    }
+
+    func validationError(for value: String) -> String? {
+        if required == true, value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Required."
+        }
+        if let maxLength, value.utf8.count > maxLength {
+            return "Use at most \(maxLength) bytes."
+        }
+        return nil
     }
 }
 
@@ -155,7 +184,7 @@ struct DescriptorHeader: Decodable {
     let tabs: [DeviceTab]?
     let nextCursor: String?
 
-    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && schemaMinor == 2 }
+    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && (2...3).contains(schemaMinor) }
 }
 
 struct DescriptorPage: Decodable {
@@ -433,7 +462,7 @@ enum LinkError: LocalizedError {
         case .requestIDsExhausted: "The app has exhausted the device protocol’s request IDs."
         case .unsupportedContent(let message): message
         case let .incompatible(protocolMajor, protocolMinor, schemaMajor, schemaMinor):
-            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schema 1.2."
+            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schemas 1.2 and 1.3."
         }
     }
 }
@@ -450,7 +479,15 @@ struct ActionParameters: Encodable {
     let action: String
     var tab: String? = nil
     var object: String? = nil
+    var inputs: [String: String]? = nil
 }
+
+enum ActionOutcome {
+    case completed
+    case invalidInputs([String: String])
+    case failed
+}
+
 struct SaveParameters: Encodable {
     let revision: String
     let values: [String: Value]

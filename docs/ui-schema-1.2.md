@@ -1,6 +1,6 @@
 # ESP32BLE UI schema 1.2
 
-This contract lets an ESP32 supply the interface for its device screen in ESP32BLE. The app requires **UI schema 1.2**. It uses the BLE API major version **1** and the same framing as earlier firmware. Report protocol minor **1** for this contract. The renderer is shared by all device types.
+This contract lets an ESP32 supply the interface for its device screen in ESP32BLE. This document describes **UI schema 1.2**. See [schema 1.3](ui-schema-1.3.md) for temporary action inputs and app compatibility. It uses the BLE API major version **1** and the same framing as earlier firmware. Report protocol minor **1** for this contract. The renderer is shared by all device types.
 
 Use the [descriptor JSON Schema](ui-schema-1.2.schema.json) to validate each descriptor response and the [example](ui-schema-1.2.example.json) as a starting point. The app also checks constraints that span pages, such as unique IDs and valid numeric ranges.
 

@@ -79,12 +79,12 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGNING_ALLOWED = NO;
-                CURRENT_PROJECT_VERSION = 6;
+                CURRENT_PROJECT_VERSION = 8;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = ESP32BLE;
                 INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to and control your ESP32 devices.";
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-                MARKETING_VERSION = 1.2;
+                MARKETING_VERSION = 1.3;
                 PRODUCT_BUNDLE_IDENTIFIER = cz.ok2dds.esp32ble;
                 PRODUCT_NAME = ESP32BLE;
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

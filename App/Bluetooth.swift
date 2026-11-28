@@ -406,7 +406,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
                 cancel(active)
                 resetSession()
             case is DecodingError:
-                problem = "The device sent data that does not match UI schema 1.2."
+                problem = "The device sent data that does not match its declared UI schema."
                 cancel(active)
                 resetSession()
             default:
@@ -702,9 +702,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         }
     }
 
-    func invoke(_ label: String, parameters: ActionParameters) async {
-        guard ready, stateSynchronized, !busy else { return }
-        if parameters.object == nil, !isAvailable(parameters.action) { return }
+    @discardableResult
+    func invoke(_ label: String, parameters: ActionParameters) async -> ActionOutcome {
+        guard ready, stateSynchronized, !busy else { return .failed }
+        if parameters.object == nil, !isAvailable(parameters.action) { return .failed }
         busy = true
         let session = generation
         let device = selected?.id
@@ -713,15 +714,21 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             let _: Empty = try await request("action.invoke", parameters, success: "\(label) completed.", check: {
                 self.stateSynchronized && (parameters.object != nil || self.isAvailable(parameters.action))
             })
+            return generation == session ? .completed : .failed
         } catch is CancellationError {
-            return
+            return .failed
         } catch {
-            guard selected?.id == device, device != nil else { return }
+            guard selected?.id == device, device != nil else { return .failed }
             if generation != session {
                 enqueue("Connection interrupted. The outcome of “\(label)” is unknown.", severity: .warning, automatic: false)
+            } else if parameters.inputs != nil, let failure = error as? RPCFailure,
+                      let fields = failure.error.fields, !fields.isEmpty {
+                if let message = failure.message { enqueue(message, fallback: .error) }
+                return .invalidInputs(fields)
             } else {
                 report(error)
             }
+            return .failed
         }
     }
 
