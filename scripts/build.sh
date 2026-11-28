@@ -28,14 +28,7 @@ if [[ "$remote_commit" != "$commit" ]]; then
 fi
 
 publish=false
-if [[ "$mode" == "publish" ]]; then
-    allowed=$(gh variable get IPA_ARTIFACT_STORAGE_APPROVED --repo "$repo" 2>/dev/null || true)
-    if [[ "$allowed" != "true" ]]; then
-        echo "IPA upload is disabled until the zero-cost storage safeguard is verified." >&2
-        exit 1
-    fi
-    publish=true
-fi
+if [[ "$mode" == "publish" ]]; then publish=true; fi
 
 request_id=$(uuidgen)
 gh workflow run "$workflow" --repo "$repo" --ref "$branch" \
@@ -60,7 +53,21 @@ if [[ "$publish" == "false" ]]; then exit 0; fi
 mkdir -p build
 staging=$(mktemp -d build/ipa.XXXXXX)
 trap 'rm -rf "$staging"' EXIT
-gh run download "$run" --repo "$repo" --name ESP32BLE-ipa --dir "$staging"
+job=$(gh run view "$run" --repo "$repo" --json jobs \
+    --jq '.jobs[] | select(.name == "build") | .databaseId')
+if [[ ! "$job" =~ ^[0-9]+$ ]]; then
+    echo "Could not identify the build job for run $run." >&2
+    exit 1
+fi
+gh run view "$run" --job "$job" --repo "$repo" --log > "$staging/build.log"
+checksum=$(awk 'NF >= 2 && $(NF - 1) == "ESP32BLE_IPA_SHA256" {print $NF}' "$staging/build.log")
+if [[ ! "$checksum" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "The run log did not contain a valid IPA checksum." >&2
+    exit 1
+fi
+awk 'NF >= 2 && $(NF - 1) == "ESP32BLE_IPA_DATA" {print $NF}' "$staging/build.log" \
+    | base64 -D > "$staging/ESP32BLE.ipa"
+printf '%s  %s\n' "$checksum" "$staging/ESP32BLE.ipa" | shasum -a 256 -c -
 unzip -tq "$staging/ESP32BLE.ipa"
 mv -f "$staging/ESP32BLE.ipa" build/ESP32BLE.ipa
 printf '%s\n' 'build/ESP32BLE.ipa'

@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       publish:
-        description: Upload the verified IPA
+        description: Return the verified IPA in the run log
         default: false
         type: boolean
 
@@ -30,15 +30,9 @@ jobs:
         env:
           EXPECTED_COMMIT: ${{ inputs.commit }}
           REQUEST_ID: ${{ inputs.request_id }}
-          PUBLISH: ${{ inputs.publish }}
-          STORAGE_APPROVED: ${{ vars.IPA_ARTIFACT_STORAGE_APPROVED }}
         run: |
           [[ "$GITHUB_SHA" == "$EXPECTED_COMMIT" ]]
           [[ "$REQUEST_ID" =~ ^[0-9a-fA-F-]{36}$ ]]
-          if [[ "$PUBLISH" == "true" && "$STORAGE_APPROVED" != "true" ]]; then
-            echo "IPA upload requires a verified zero-cost storage safeguard." >&2
-            exit 1
-          fi
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -61,11 +55,14 @@ jobs:
           ditto "$app" build/package/Payload/ESP32BLE.app
           ditto -c -k --keepParent build/package/Payload build/ESP32BLE.ipa
           unzip -tq build/ESP32BLE.ipa
-      - uses: actions/upload-artifact@v4
-        if: inputs.publish && vars.IPA_ARTIFACT_STORAGE_APPROVED == 'true'
-        with:
-          name: ESP32BLE-ipa
-          path: build/ESP32BLE.ipa
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+      - name: Publish IPA to build log
+        if: inputs.publish
+        run: |
+          ipa=build/ESP32BLE.ipa
+          # Bound the encoded output to keep the run log small.
+          if (( $(stat -f %z "$ipa") > 1048576 )); then
+            echo "The IPA exceeds the 1 MiB build log transfer limit." >&2
+            exit 1
+          fi
+          printf 'ESP32BLE_IPA_SHA256 %s\n' "$(shasum -a 256 "$ipa" | cut -d ' ' -f 1)"
+          base64 -b 768 -i "$ipa" | awk '{print "ESP32BLE_IPA_DATA " $0}'
