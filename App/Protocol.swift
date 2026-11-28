@@ -51,14 +51,53 @@ struct Item: Decodable, Identifiable {
     let help: String?
     let min: Double?
     let max: Double?
+    let step: Double?
     let maxLength: Int?
     let choices: [Value]?
     let refreshIntervalMs: Int?
+    let symbol: String?
+    let emphasis: String?
+    let optional: Bool?
+    let mark: String?
 
     var isSupported: Bool {
-        if kind == "action" { return true }
-        return (kind == "status" || kind == "setting") &&
-            ["text", "integer", "decimal", "toggle", "choice"].contains(type ?? "")
+        switch kind {
+        case "action": true
+        case "status":
+            ["text", "integer", "decimal", "toggle", "choice", "metric",
+             "badge", "gauge", "progress"].contains(type ?? "")
+        case "setting":
+            ["text", "multiline", "integer", "decimal", "toggle", "choice",
+             "slider", "stepper"].contains(type ?? "")
+        case "live": type == "slider"
+        case "chart": ["line", "area", "point", "bar"].contains(mark ?? "")
+        default: false
+        }
+    }
+
+    var maySkip: Bool { optional == true && (kind == "status" || kind == "chart" || kind == "display") }
+    var range: ClosedRange<Double>? {
+        guard let min, let max, min.isFinite, max.isFinite, min < max else { return nil }
+        return min...max
+    }
+
+    var valid: Bool {
+        guard !label.isEmpty, maxLength.map({ $0 >= 0 }) != false,
+              refreshIntervalMs.map({ $0 > 0 && $0 <= Int(Int32.max) }) != false,
+              min.map({ $0.isFinite }) != false, max.map({ $0.isFinite }) != false,
+              min == nil || max == nil || min! <= max! else { return false }
+        switch type {
+        case "slider", "stepper":
+            guard let range, (range.upperBound - range.lowerBound).isFinite else { return false }
+            if let step, !step.isFinite || step <= 0 || step > range.upperBound - range.lowerBound { return false }
+            return type != "stepper" || step != nil
+        case "gauge", "progress":
+            return range != nil
+        case "choice" where kind == "setting":
+            guard let choices, !choices.isEmpty, Set(choices).count == choices.count else { return false }
+            return choices.allSatisfy { switch $0 { case .text, .integer: true; default: false } }
+        default: return true
+        }
     }
 
     func validationError(_ value: Value) -> String? {
@@ -71,28 +110,304 @@ struct Item: Decodable, Identifiable {
         }
         return nil
     }
+
+    func numericValue(_ number: Double) -> Value {
+        if let integer = Int64(exactly: number) { return .integer(integer) }
+        return .decimal(number)
+    }
 }
 
-struct Group: Decodable, Identifiable {
+struct Subsection: Decodable, Identifiable {
     let id: String
     let label: String
+    let collapsible: Bool?
     let items: [Item]
 }
 
-struct Descriptor: Decodable {
+struct DeviceGroup: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let items: [Item]?
+    let subsections: [Subsection]?
+
+    var allItems: [Item] { (items ?? []) + (subsections ?? []).flatMap(\.items) }
+}
+
+struct DeviceTab: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let symbol: String?
+    let kind: String
+    let groups: [DeviceGroup]?
+    let map: MapDefinition?
+
+    var items: [Item] { (groups ?? []).flatMap(\.allItems) }
+}
+
+struct DescriptorHeader: Decodable {
     let protocolMajor: Int
     let protocolMinor: Int
     let schemaMajor: Int
     let schemaMinor: Int
     let deviceType: String
     let name: String
-    let groups: [Group]
+    let revision: String?
+    let tabs: [DeviceTab]?
+    let nextCursor: String?
 
-    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && schemaMinor == 1 }
-    var items: [Item] { groups.flatMap(\.items).filter(\.isSupported) }
+    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && schemaMinor == 2 }
 }
 
-struct Snapshot: Decodable { let values: [String: Value] }
+struct DescriptorPage: Decodable {
+    let revision: String
+    let tabs: [DeviceTab]
+    let nextCursor: String?
+}
+
+struct DescriptorPageParameters: Encodable {
+    let revision: String
+    let cursor: String
+}
+
+struct Descriptor {
+    let name: String
+    let tabs: [DeviceTab]
+    let omissions: Int
+
+    init(header: DescriptorHeader, fragments: [DeviceTab]) throws {
+        guard header.isSupported else {
+            throw LinkError.incompatible(header.protocolMajor, header.protocolMinor, header.schemaMajor, header.schemaMinor)
+        }
+        guard !header.name.isEmpty, !fragments.isEmpty else { throw LinkError.unsupportedContent("Missing required device tabs or name.") }
+        var tabs: [DeviceTab] = []
+        for fragment in fragments {
+            if let previous = tabs.last, previous.id == fragment.id {
+                guard previous.kind == "content", fragment.kind == previous.kind,
+                      previous.label == fragment.label, previous.symbol == fragment.symbol,
+                      fragment.map == nil, let groups = fragment.groups, !groups.isEmpty else {
+                    throw LinkError.unsupportedContent("A paged tab has inconsistent content.")
+                }
+                tabs[tabs.count - 1] = DeviceTab(id: previous.id, label: previous.label, symbol: previous.symbol,
+                                                 kind: previous.kind, groups: (previous.groups ?? []) + groups, map: nil)
+            } else {
+                tabs.append(fragment)
+            }
+        }
+        var ids = Set<String>()
+        func register(_ id: String) throws {
+            guard !id.isEmpty, id.utf8.count <= 96, ids.insert(id).inserted else {
+                throw LinkError.unsupportedContent("A screen element has an invalid or duplicate ID.")
+            }
+        }
+        var omissions = 0
+        for tab in tabs {
+            try register(tab.id)
+            guard !tab.label.isEmpty else { throw LinkError.unsupportedContent("A tab is missing its label.") }
+            switch tab.kind {
+            case "map":
+                guard tab.groups == nil, let map = tab.map, map.valid else {
+                    throw LinkError.unsupportedContent("A map tab has invalid options.")
+                }
+            case "content":
+                guard tab.map == nil, let groups = tab.groups else {
+                    throw LinkError.unsupportedContent("A content tab is missing its sections.")
+                }
+                for group in groups {
+                    try register(group.id)
+                    guard !group.label.isEmpty else { throw LinkError.unsupportedContent("A section is missing its label.") }
+                    for subsection in group.subsections ?? [] {
+                        try register(subsection.id)
+                        guard !subsection.label.isEmpty else { throw LinkError.unsupportedContent("A subsection is missing its label.") }
+                    }
+                    for item in group.allItems {
+                        try register(item.id)
+                        if item.isSupported && item.valid { continue }
+                        guard item.maySkip else {
+                            throw LinkError.unsupportedContent("Unsupported or invalid control: \(item.label)")
+                        }
+                        omissions += 1
+                    }
+                }
+            default:
+                throw LinkError.unsupportedContent("Unsupported type of tab: \(tab.kind)")
+            }
+        }
+        self.name = header.name
+        self.tabs = tabs
+        self.omissions = omissions
+    }
+
+    var items: [Item] { tabs.flatMap(\.items).filter { $0.isSupported && $0.valid } }
+
+    func availability(of state: [String: ElementState]) -> Set<String> {
+        var available = Set<String>()
+        for tab in tabs {
+            for group in tab.groups ?? [] where state[group.id]?.allowsUse != false {
+                for item in group.items ?? [] where state[item.id]?.allowsUse != false {
+                    available.insert(item.id)
+                }
+                for subsection in group.subsections ?? [] where state[subsection.id]?.allowsUse != false {
+                    for item in subsection.items where state[item.id]?.allowsUse != false {
+                        available.insert(item.id)
+                    }
+                }
+            }
+        }
+        return available
+    }
+}
+
+struct ElementState: Decodable, Equatable {
+    let visible: Bool
+    let enabled: Bool
+    var allowsUse: Bool { visible && enabled }
+}
+
+struct UISnapshot: Decodable {
+    let eventSequence: UInt32
+    let states: [String: ElementState]
+    let nextCursor: String?
+}
+
+struct UIStateParameters: Encodable {
+    let eventSequence: UInt32
+    let cursor: String
+}
+
+struct DeviceEvent: Decodable {
+    let v: Int
+    let sequence: UInt32
+    let type: String
+    let message: DeviceMessage?
+    let states: [String: ElementState]?
+
+    var valid: Bool {
+        v == 1 && sequence > 0 &&
+            (type == "message" ? message != nil : type == "ui_state" && states != nil)
+    }
+}
+
+struct DeviceMessage: Decodable {
+    let text: String
+    let severity: String?
+    let dismiss: String?
+}
+
+struct OverlayMessage: Identifiable {
+    enum Severity: String {
+        case success, info, warning, error
+    }
+
+    let id = UUID()
+    let text: String
+    let severity: Severity
+    let automatic: Bool
+}
+
+struct MapDefinition: Decodable {
+    let refreshIntervalMs: Int
+    let followMarkerId: String?
+    let center: Coordinate?
+    let spanDegrees: Double?
+
+    var valid: Bool {
+        refreshIntervalMs > 0 && refreshIntervalMs <= Int(Int32.max) &&
+            center.map(\.valid) != false &&
+            spanDegrees.map { $0 > 0 && $0 <= 180 } != false
+    }
+}
+
+struct Coordinate: Decodable, Equatable {
+    let latitude: Double
+    let longitude: Double
+
+    var valid: Bool { (-90...90).contains(latitude) && (-180...180).contains(longitude) }
+}
+
+struct MapObject: Decodable, Identifiable {
+    let id: String
+    let kind: String
+    let label: String?
+    let detail: String?
+    let symbol: String?
+    let emphasis: String?
+    let coordinate: Coordinate?
+    let coordinates: [Coordinate]?
+    let radiusMeters: Double?
+    let zIndex: Int?
+    let geometryOffset: Int?
+    let actions: [MapAction]?
+
+    var valid: Bool {
+        guard !id.isEmpty, id.utf8.count <= 96,
+              (actions ?? []).allSatisfy({ !$0.id.isEmpty && !$0.label.isEmpty }),
+              Set((actions ?? []).map(\.id)).count == (actions ?? []).count else { return false }
+        switch kind {
+        case "marker": return coordinate?.valid == true && label?.isEmpty == false
+        case "trail", "polygon":
+            guard let coordinates, coordinates.count >= (kind == "trail" ? 2 : 3),
+                  coordinates.allSatisfy(\.valid) else { return false }
+            return kind == "trail" || label?.isEmpty == false
+        case "circle":
+            return coordinate?.valid == true && radiusMeters.map({ $0.isFinite && $0 > 0 }) == true && label?.isEmpty == false
+        default: return false
+        }
+    }
+}
+
+struct MapAction: Decodable, Identifiable {
+    let id: String
+    let label: String
+}
+
+struct MapParameters: Encodable {
+    let tab: String
+    let afterRevision: String?
+    let cursor: String?
+}
+
+struct MapPage: Decodable {
+    let revision: String
+    let reset: Bool?
+    let objects: [MapObject]
+    let removed: [String]?
+    let nextCursor: String?
+}
+
+struct HistoryParameters: Encodable {
+    let chart: String
+    let fromMs: Int64?
+    let toMs: Int64?
+    let revision: String?
+    let cursor: String?
+}
+
+struct HistoryPage: Decodable {
+    let revision: String
+    let oldestMs: Int64
+    let newestMs: Int64
+    let fromMs: Int64
+    let toMs: Int64
+    let samples: [HistorySample]
+    let nextCursor: String?
+}
+
+struct HistorySample: Decodable, Identifiable {
+    let timeMs: Int64
+    let value: Double
+    var id: Int64 { timeMs }
+    var date: Date { Date(timeIntervalSince1970: Double(timeMs) / 1000) }
+}
+
+struct LiveParameters: Encodable {
+    let control: String
+    let value: Value
+}
+
+struct Snapshot: Decodable {
+    let values: [String: Value]
+    let stale: [String]?
+}
 struct Configuration: Decodable {
     let revision: String
     let values: [String: Value]
@@ -108,6 +423,7 @@ struct DeviceFailure: Decodable, LocalizedError {
 enum LinkError: LocalizedError {
     case unavailable, malformed, timeout, requestIDsExhausted
     case incompatible(Int, Int, Int, Int)
+    case unsupportedContent(String)
 
     var errorDescription: String? {
         switch self {
@@ -115,8 +431,9 @@ enum LinkError: LocalizedError {
         case .malformed: "The device sent an invalid BLE response."
         case .timeout: "The device did not finish responding."
         case .requestIDsExhausted: "The app has exhausted the device protocol’s request IDs."
+        case .unsupportedContent(let message): message
         case let .incompatible(protocolMajor, protocolMinor, schemaMajor, schemaMinor):
-            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schema 1.1."
+            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schema 1.2."
         }
     }
 }
@@ -129,7 +446,11 @@ struct Request<Parameters: Encodable>: Encodable {
 }
 
 struct Empty: Codable {}
-struct ActionParameters: Encodable { let action: String }
+struct ActionParameters: Encodable {
+    let action: String
+    var tab: String? = nil
+    var object: String? = nil
+}
 struct SaveParameters: Encodable {
     let revision: String
     let values: [String: Value]
@@ -139,6 +460,7 @@ struct Response<Result: Decodable>: Decodable {
     let id: UInt32?
     let result: Result?
     let error: DeviceFailure?
+    let message: DeviceMessage?
 }
 
 struct Frame {
@@ -187,5 +509,87 @@ struct RequestIDs {
         }
         last += 1
         return last
+    }
+}
+
+struct RPCFailure: LocalizedError {
+    let error: DeviceFailure
+    let message: DeviceMessage?
+    var errorDescription: String? { error.message }
+}
+
+struct LiveResult: Decodable { let value: Value }
+
+struct PageCursor {
+    var cursor: String?
+    private var visited = Set<String>()
+
+    init(_ cursor: String?) { self.cursor = cursor }
+
+    mutating func next() throws -> String? {
+        guard let cursor else { return nil }
+        guard !cursor.isEmpty, cursor.utf8.count <= 256,
+              visited.count < 128, visited.insert(cursor).inserted else { throw LinkError.malformed }
+        return cursor
+    }
+}
+
+struct MapData {
+    var revision: String?
+    private(set) var objects: [MapObject] = []
+
+    mutating func apply(revision: String, objects upserts: [MapObject], removed: [String], reset: Bool) throws {
+        guard !revision.isEmpty else { throw LinkError.malformed }
+        struct Geometry {
+            let base: MapObject
+            var coordinates: [Coordinate]
+        }
+        var assembled: [String: Geometry] = [:]
+        var order: [String] = []
+        var pointCount = 0
+        for object in upserts {
+            pointCount += object.coordinates?.count ?? 0
+            guard pointCount <= 30_000 else { throw LinkError.malformed }
+            let offset = object.geometryOffset ?? 0
+            if offset == 0 {
+                guard assembled[object.id] == nil else { throw LinkError.malformed }
+                order.append(object.id)
+                assembled[object.id] = Geometry(base: object, coordinates: object.coordinates ?? [])
+            } else {
+                guard var existing = assembled.removeValue(forKey: object.id), offset == existing.coordinates.count,
+                      (object.kind == "trail" || object.kind == "polygon"), object.kind == existing.base.kind,
+                      let coordinates = object.coordinates, !coordinates.isEmpty else { throw LinkError.malformed }
+                existing.coordinates.append(contentsOf: coordinates)
+                assembled[object.id] = existing
+            }
+        }
+        let removedIDs = Set(removed)
+        guard removedIDs.isDisjoint(with: order) else { throw LinkError.malformed }
+        var next = reset ? [] : objects.filter { !removedIDs.contains($0.id) }
+        for id in order {
+            guard let geometry = assembled[id] else { throw LinkError.malformed }
+            let base = geometry.base
+            let shape = MapObject(id: base.id, kind: base.kind, label: base.label, detail: base.detail,
+                                  symbol: base.symbol, emphasis: base.emphasis, coordinate: base.coordinate,
+                                  coordinates: geometry.coordinates.isEmpty ? nil : geometry.coordinates,
+                                  radiusMeters: base.radiusMeters, zIndex: base.zIndex, geometryOffset: nil,
+                                  actions: base.actions)
+            guard shape.valid else { throw LinkError.malformed }
+            if let index = next.firstIndex(where: { $0.id == id }) { next[index] = shape }
+            else { next.append(shape) }
+        }
+        guard next.count <= 512, next.reduce(0, { $0 + ($1.coordinates?.count ?? 0) }) <= 30_000 else {
+            throw LinkError.malformed
+        }
+        self.objects = next
+        self.revision = revision
+    }
+
+    var drawingOrder: [MapObject] {
+        objects.enumerated().sorted {
+            let left = $0.element.zIndex ?? 0
+            let right = $1.element.zIndex ?? 0
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element)
     }
 }

@@ -1,0 +1,64 @@
+{
+  "protocol_major": 1,
+  "protocol_minor": 1,
+  "schema_major": 1,
+  "schema_minor": 2,
+  "device_type": "workshop_controller",
+  "name": "Workshop Controller",
+  "tabs": [
+    {
+      "id": "status_tab",
+      "label": "Status",
+      "symbol": "chart.line.uptrend.xyaxis",
+      "kind": "content",
+      "groups": [
+        {
+          "id": "measurements",
+          "label": "Measurements",
+          "items": [
+            {"id": "temperature", "label": "Temperature", "kind": "status", "type": "metric", "unit": "°C", "refresh_interval_ms": 2000},
+            {"id": "fill", "label": "Tank level", "kind": "status", "type": "gauge", "min": 0, "max": 100, "unit": "%"},
+            {"id": "cycle", "label": "Fill cycle", "kind": "status", "type": "progress", "min": 0, "max": 100, "unit": "%"},
+            {"id": "health", "label": "Controller", "kind": "status", "type": "badge", "symbol": "heart.text.clipboard"},
+            {"id": "temperature_history", "label": "Temperature history", "kind": "chart", "mark": "line", "unit": "°C"},
+            {"id": "brightness", "label": "Indicator brightness", "kind": "live", "type": "slider", "min": 0, "max": 100, "step": 5, "unit": "%"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "site_map",
+      "label": "Map",
+      "symbol": "map",
+      "kind": "map",
+      "map": {"refresh_interval_ms": 2000, "follow_marker_id": "shed"}
+    },
+    {
+      "id": "settings_tab",
+      "label": "Settings",
+      "symbol": "gearshape",
+      "kind": "content",
+      "groups": [
+        {
+          "id": "general",
+          "label": "General",
+          "items": [
+            {"id": "threshold", "label": "Alarm threshold", "kind": "setting", "type": "slider", "min": 0, "max": 100, "step": 1},
+            {"id": "identify", "label": "Identify device", "kind": "action", "symbol": "lightbulb"}
+          ],
+          "subsections": [
+            {
+              "id": "details",
+              "label": "Details",
+              "collapsible": true,
+              "items": [
+                {"id": "retries", "label": "Retries", "kind": "setting", "type": "stepper", "min": 0, "max": 10, "step": 1},
+                {"id": "notes", "label": "Notes", "kind": "setting", "type": "multiline", "max_length": 120}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

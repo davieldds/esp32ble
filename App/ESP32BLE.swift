@@ -1,5 +1,8 @@
 import CoreBluetooth
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @main
 struct ESP32BLE: App {
@@ -10,7 +13,7 @@ struct ESP32BLE: App {
         WindowGroup {
             DeviceList(bluetooth: bluetooth)
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    bluetooth.setVisible(phase != .background)
+                    bluetooth.setVisible(phase != .background, foreground: phase == .active)
                 }
         }
     }
@@ -92,195 +95,444 @@ private struct DeviceList: View {
 private struct DeviceScreen: View {
     let bluetooth: Bluetooth
     let name: String
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var edits: [String: Value] = [:]
-    @State private var numericInput: [String: String] = [:]
-
-    private var canEdit: Bool { bluetooth.ready && !bluetooth.busy }
+    @State private var selection = ""
 
     var body: some View {
-        Form {
+        Group {
             if let problem = bluetooth.problem {
                 ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
                                        description: Text(problem))
-            } else if let descriptor = bluetooth.descriptor {
-                if let notice = bluetooth.notice {
-                    Section { Text(notice).font(.subheadline) }
-                }
-                ForEach(descriptor.groups) { group in
-                    let items = group.items.filter(\.isSupported)
-                    if !items.isEmpty {
-                        Section(group.label) {
-                            ForEach(items) { item in row(item) }
+            } else if let descriptor = bluetooth.descriptor, let first = descriptor.tabs.first {
+                let selected = descriptor.tabs.contains { $0.id == selection } ? selection : first.id
+                TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
+                    ForEach(descriptor.tabs) { tab in
+                        Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),
+                            value: tab.id) {
+                            if let map = tab.map {
+                                DeviceMap(bluetooth: bluetooth, tab: tab, definition: map, selected: selected == tab.id)
+                            } else {
+                                ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
+                                           omissions: descriptor.omissions)
+                            }
                         }
-                    }
-                }
-                if descriptor.items.contains(where: { $0.kind == "setting" }) {
-                    Section {
-                        Button("Save Settings") {
-                            Task { if await bluetooth.save(edits) { clearDraft() } }
-                        }
-                        .disabled(!canEdit || edits.isEmpty || invalidDraft)
                     }
                 }
             } else {
-                Section {
-                    HStack {
-                        ProgressView()
-                        Text(bluetooth.connectionStatus)
-                    }
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(bluetooth.connectionStatus)
                     if let failure = bluetooth.connectionFailure {
                         Text(failure).font(.footnote).foregroundStyle(.secondary)
                     }
-                    if let notice = bluetooth.notice { Text(notice).font(.subheadline) }
                 }
+                .multilineTextAlignment(.center)
+                .padding()
             }
         }
         .navigationTitle(bluetooth.descriptor?.name ?? name)
-        .refreshable { await bluetooth.refresh() }
-        .onChange(of: bluetooth.generation) { _, _ in clearDraft() }
-        .task(id: PollKey(generation: bluetooth.generation,
-                          enabled: bluetooth.ready && scenePhase == .active)) {
-            await runPolling()
+        .toolbar {
+            if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
+                Button("Save") { Task { await bluetooth.save() } }
+                    .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
+                    .accessibilityHint("Saves pending settings from all tabs")
+            }
+        }
+        .overlay {
+            if let message = bluetooth.messages.first {
+                MessageOverlay(message: message) { bluetooth.dismissMessage(message.id) }
+                    .id(message.id)
+                    .padding(20)
+            }
+        }
+    }
+
+    private var validDraft: Bool {
+        guard let items = bluetooth.descriptor?.items else { return false }
+        return !items.contains { fieldError($0, bluetooth: bluetooth) != nil }
+    }
+}
+
+private struct MessageOverlay: View {
+    let message: OverlayMessage
+    let dismiss: () -> Void
+
+    private var style: (symbol: String, label: String, color: Color) {
+        switch message.severity {
+        case .success: ("checkmark.circle.fill", "Success", .green)
+        case .info: ("info.circle.fill", "Information", .blue)
+        case .warning: ("exclamationmark.triangle.fill", "Warning", .orange)
+        case .error: ("exclamationmark.circle.fill", "Error", .red)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label {
+                Text(message.text).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: style.symbol).foregroundStyle(style.color)
+            }
+            .accessibilityLabel("\(style.label): \(message.text)")
+            .allowsHitTesting(false)
+            if !message.automatic {
+                Button("Dismiss", systemImage: "xmark") { dismiss() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("Dismiss message")
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 420)
+        .background {
+            RoundedRectangle(cornerRadius: 18).fill(.regularMaterial).allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .allowsHitTesting(!message.automatic)
+        .task(id: message.id) {
+            AccessibilityNotification.Announcement("\(style.label): \(message.text)").post()
+            guard message.automatic else { return }
+            do { try await Task.sleep(for: .seconds(4)) }
+            catch { return }
+            dismiss()
+        }
+    }
+}
+
+private struct ContentTab: View {
+    let bluetooth: Bluetooth
+    let tab: DeviceTab
+    let selected: Bool
+    let omissions: Int
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var expanded: Set<String> = []
+
+    var body: some View {
+        Form {
+            if omissions > 0 {
+                Section {
+                    Label("Some optional content can’t be displayed.", systemImage: "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(tab.groups ?? []) { group in
+                if bluetooth.elementStates[group.id]?.visible != false {
+                    Section(group.label) {
+                        fields(group.items ?? [])
+                        ForEach(group.subsections ?? []) { section in
+                            if bluetooth.elementStates[section.id]?.visible != false {
+                                subsection(section)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .refreshable { if selected { await bluetooth.refresh() } }
+        .task(id: PollKey(generation: bluetooth.generation, active: active,
+                          statusIDs: visibleStatuses.map(\.id))) {
+            guard active, !visibleStatuses.isEmpty else { return }
+            let interval = visibleStatuses.compactMap(\.refreshIntervalMs).min()
+            repeat {
+                while bluetooth.busy {
+                    do { try await Task.sleep(for: .milliseconds(50)) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                await bluetooth.refresh()
+                guard let interval else { return }
+                do { try await Task.sleep(for: .milliseconds(interval)) }
+                catch { return }
+            } while !Task.isCancelled
+        }
+    }
+
+    private var active: Bool { selected && bluetooth.ready && scenePhase == .active }
+
+    private var visibleStatuses: [Item] {
+        (tab.groups ?? []).filter { bluetooth.elementStates[$0.id]?.visible != false }.flatMap { group in
+            let nested = (group.subsections ?? []).filter {
+                bluetooth.elementStates[$0.id]?.visible != false && ($0.collapsible != true || expanded.contains($0.id))
+            }.flatMap(\.items)
+            return ((group.items ?? []) + nested).filter {
+                $0.kind == "status" || $0.kind == "live"
+            }.filter { $0.valid && $0.isSupported && bluetooth.elementStates[$0.id]?.visible != false }
         }
     }
 
     private struct PollKey: Equatable {
         let generation: Int
-        let enabled: Bool
+        let active: Bool
+        let statusIDs: [String]
     }
 
-    private func runPolling() async {
-        guard scenePhase == .active, bluetooth.ready,
-              let descriptor = bluetooth.descriptor,
-              descriptor.items.contains(where: { $0.kind == "status" }) else { return }
-
-        let interval = descriptor.items
-            .filter { $0.kind == "status" }
-            .compactMap(\.refreshIntervalMs)
-            .filter { $0 > 0 }
-            .min()
-
-        await bluetooth.refresh()
-        guard let interval else { return }
-        while !Task.isCancelled {
-            do { try await Task.sleep(for: .milliseconds(interval)) }
-            catch { return }
-            while bluetooth.busy {
-                do { try await Task.sleep(for: .milliseconds(50)) }
-                catch { return }
+    @ViewBuilder private func subsection(_ section: Subsection) -> some View {
+        if section.collapsible == true {
+            DisclosureGroup(section.label, isExpanded: Binding(
+                get: { expanded.contains(section.id) },
+                set: { if $0 { expanded.insert(section.id) } else { expanded.remove(section.id) } }
+            )) {
+                fields(section.items)
             }
-            guard bluetooth.ready, !Task.isCancelled else { return }
-            await bluetooth.refresh()
+        } else {
+            Text(section.label).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            fields(section.items)
         }
     }
 
-    @ViewBuilder private func row(_ item: Item) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    private func fields(_ items: [Item]) -> some View {
+        ForEach(items.filter { $0.isSupported && $0.valid && bluetooth.elementStates[$0.id]?.visible != false }) { item in
+            ElementRow(bluetooth: bluetooth, item: item, selected: active)
+        }
+    }
+}
+
+private struct ElementRow: View {
+    let bluetooth: Bluetooth
+    let item: Item
+    let selected: Bool
+
+    private var canEdit: Bool { bluetooth.isAvailable(item.id) && !bluetooth.busy }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
             switch item.kind {
             case "status":
-                LabeledContent(item.label) { Text(display(bluetooth.values[item.id] ?? .null, unit: item.unit)) }
-            case "setting":
-                setting(item).disabled(!canEdit)
+                status
+            case "setting", "live":
+                editor.disabled(!canEdit)
             case "action":
-                Button(item.label) { Task { await bluetooth.invoke(item) } }
-                    .disabled(!canEdit)
+                Button(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle")) {
+                    Task { await bluetooth.invoke(item.label, parameters: ActionParameters(action: item.id)) }
+                }
+                .disabled(!canEdit)
+            case "chart":
+                HistoryChart(bluetooth: bluetooth, item: item, selected: selected)
             default:
                 EmptyView()
             }
             if let help = item.help {
                 Text(help).font(.footnote).foregroundStyle(.secondary)
             }
-            if let error = localError(item) ?? bluetooth.fields[item.id] {
+            if let error = fieldError(item, bluetooth: bluetooth) ?? bluetooth.fields[item.id] {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         }
     }
 
-    private func display(_ value: Value, unit: String?) -> String {
-        guard value != .null, let unit else { return value.label }
-        return "\(value.label) \(unit)"
-    }
-
-    private func value(_ item: Item) -> Value {
-        edits[item.id] ?? bluetooth.configuration?.values[item.id] ?? .null
-    }
-
-    private func store(_ value: Value, for item: Item) {
-        if value == bluetooth.configuration?.values[item.id] { edits.removeValue(forKey: item.id) }
-        else { edits[item.id] = value }
-    }
-
-    @ViewBuilder private func setting(_ item: Item) -> some View {
+    @ViewBuilder private var status: some View {
+        let value = bluetooth.values[item.id] ?? .null
+        let label = display(value, unit: item.unit)
         switch item.type {
-        case "toggle":
-            Toggle(item.label, isOn: Binding(get: { value(item) == .toggle(true) },
-                                             set: { store(.toggle($0), for: item) }))
-        case "choice":
-            let options = item.choices ?? []
-            Picker(item.label, selection: Binding(get: { value(item) }, set: { store($0, for: item) })) {
-                if !options.contains(value(item)) {
-                    Text("Select…").tag(value(item))
+        case "metric":
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.label)
+                Text(label).font(.title2.monospacedDigit())
+            }
+            .accessibilityElement(children: .combine)
+        case "badge":
+            LabeledContent(item.label) {
+                Label(label, systemImage: deviceSymbol(item.symbol, fallback: "circle.fill"))
+                    .foregroundStyle(emphasisColor(item.emphasis))
+            }
+        case "gauge":
+            if let number = value.number, let range = item.range {
+                Gauge(value: clamped(number, to: range), in: range) {
+                    Text(item.label)
+                } currentValueLabel: {
+                    Text(label)
+                } minimumValueLabel: {
+                    Text(range.lowerBound.formatted())
+                } maximumValueLabel: {
+                    Text(range.upperBound.formatted())
                 }
-                ForEach(options, id: \.self) { option in
-                    Text(display(option, unit: item.unit)).tag(option)
+                .tint(emphasisColor(item.emphasis))
+            } else { LabeledContent(item.label, value: label) }
+        case "progress":
+            if let number = value.number, let range = item.range {
+                ProgressView(value: clamped(number, to: range) - range.lowerBound,
+                             total: range.upperBound - range.lowerBound) {
+                    Text(item.label)
+                } currentValueLabel: {
+                    Text(label)
+                }
+                .tint(emphasisColor(item.emphasis))
+            } else { LabeledContent(item.label, value: label) }
+        default:
+            LabeledContent(item.label, value: label)
+        }
+        if bluetooth.stale.contains(item.id), value != .null {
+            Label("Out of date", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var value: Value { bluetooth.edits[item.id] ?? bluetooth.configuration?.values[item.id] ?? .null }
+
+    @ViewBuilder private var editor: some View {
+        switch item.type {
+        case "slider":
+            if let range = item.range {
+                let stored = item.kind == "live" ? bluetooth.values[item.id] : value
+                if let number = stored?.number {
+                    DeviceSlider(item: item, range: range, value: number) { number in
+                        let next = item.numericValue(number)
+                        if item.kind == "live" { Task { await bluetooth.setLive(item, value: next) } }
+                        else { bluetooth.updateDraft(next, for: item) }
+                    } draft: { number in
+                        if item.kind != "live" { bluetooth.updateDraft(item.numericValue(number), for: item) }
+                    }
+                } else { LabeledContent(item.label, value: "Unavailable") }
+            }
+        case "stepper":
+            if let range = item.range, let step = item.step, let number = value.number {
+                Stepper {
+                    LabeledContent(item.label, value: display(value, unit: item.unit))
+                } onIncrement: {
+                    bluetooth.updateDraft(item.numericValue(clamped(number + step, to: range)), for: item)
+                } onDecrement: {
+                    bluetooth.updateDraft(item.numericValue(clamped(number - step, to: range)), for: item)
+                }
+            } else { LabeledContent(item.label, value: "Unavailable") }
+        case "toggle":
+            Toggle(item.label, isOn: Binding(get: { value == .toggle(true) },
+                                             set: { bluetooth.updateDraft(.toggle($0), for: item) }))
+        case "choice":
+            let choices = item.choices ?? []
+            Picker(item.label, selection: Binding(get: { value }, set: { bluetooth.updateDraft($0, for: item) })) {
+                if !choices.contains(value) { Text("Select…").tag(value) }
+                ForEach(choices, id: \.self) { choice in
+                    Text(display(choice, unit: item.unit)).tag(choice)
                 }
             }
         case "integer", "decimal":
             LabeledContent(item.label) {
                 HStack(spacing: 4) {
                     TextField(item.label, text: Binding(
-                        get: { numericInput[item.id] ?? value(item).number.map {
-                            if case .integer(let integer) = value(item) { return integer.formatted(.number.grouping(.never)) }
-                            return $0.formatted(.number.grouping(.never).precision(.significantDigits(1...17)))
-                        } ?? "" },
-                        set: { text in
-                            numericInput[item.id] = text
-                            if let parsed = parse(text, for: item) { store(parsed, for: item) }
-                            else { edits.removeValue(forKey: item.id) }
-                        }
+                        get: { bluetooth.numericInput[item.id] ?? numericText(value) },
+                        set: { bluetooth.updateNumericInput($0, value: parseNumber($0, integer: item.type == "integer"), for: item) }
                     ))
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
                     if let unit = item.unit { Text(unit).foregroundStyle(.secondary) }
                 }
             }
+        case "multiline":
+            Text(item.label)
+            TextField(item.label, text: textBinding, axis: .vertical)
+                .lineLimit(3...8)
+                .autocorrectionDisabled()
         case "text":
             LabeledContent(item.label) {
-                TextField(item.label, text: Binding(
-                    get: { if case .text(let text) = value(item) { return text }; return "" },
-                    set: { store(.text($0), for: item) }
-                ))
-                .multilineTextAlignment(.trailing)
-                .autocorrectionDisabled()
+                TextField(item.label, text: textBinding)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
             }
         default:
             EmptyView()
         }
     }
 
-    private func parse(_ input: String, for item: Item) -> Value? {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if item.type == "integer" { return Int64(text).map(Value.integer) }
-        let separator = Locale.current.decimalSeparator ?? "."
-        guard let number = Double(text.replacingOccurrences(of: separator, with: ".")),
-              number.isFinite else { return nil }
-        return .decimal(number)
+    private var textBinding: Binding<String> {
+        Binding(
+            get: { if case .text(let text) = value { return text }; return "" },
+            set: { bluetooth.updateDraft(.text($0), for: item) }
+        )
     }
+}
 
-    private func localError(_ item: Item) -> String? {
-        if let text = numericInput[item.id], parse(text, for: item) == nil {
-            return item.type == "integer" ? "Enter a whole number." : "Enter a number."
+private struct DeviceSlider: View {
+    let item: Item
+    let range: ClosedRange<Double>
+    let value: Double
+    let commit: (Double) -> Void
+    let draft: (Double) -> Void
+    @State private var position: Double?
+    @State private var editing = false
+
+    var body: some View {
+        let shown = position ?? clamped(value, to: range)
+        let current = Binding(get: { shown }, set: { position = $0; draft($0) })
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent(item.label, value: display(item.numericValue(shown), unit: item.unit))
+            Group {
+                if let step = item.step {
+                    Slider(value: current, in: range, step: step, onEditingChanged: editingChanged)
+                } else {
+                    Slider(value: current, in: range, onEditingChanged: editingChanged)
+                }
+            }
+            .accessibilityLabel(item.label)
+            .accessibilityValue(display(item.numericValue(shown), unit: item.unit))
+            .accessibilityAdjustableAction { direction in
+                let step = item.step ?? (range.upperBound - range.lowerBound) / 20
+                switch direction {
+                case .increment: commit(clamped(shown + step, to: range))
+                case .decrement: commit(clamped(shown - step, to: range))
+                @unknown default: break
+                }
+            }
         }
-        return edits[item.id].flatMap { item.validationError($0) }
+        .onChange(of: value) { _, _ in if !editing { position = nil } }
     }
 
-    private var invalidDraft: Bool {
-        bluetooth.descriptor?.items.contains { localError($0) != nil } ?? false
+    private func editingChanged(_ isEditing: Bool) {
+        editing = isEditing
+        if !isEditing, let position {
+            commit(position)
+            self.position = nil
+        }
     }
+}
 
-    private func clearDraft() {
-        edits = [:]
-        numericInput = [:]
+@MainActor private func fieldError(_ item: Item, bluetooth: Bluetooth) -> String? {
+    if let text = bluetooth.numericInput[item.id], parseNumber(text, integer: item.type == "integer") == nil {
+        return item.type == "integer" ? "Enter a whole number." : "Enter a number."
+    }
+    return bluetooth.edits[item.id].flatMap { item.validationError($0) }
+}
+
+private func parseNumber(_ input: String, integer: Bool) -> Value? {
+    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if integer { return Int64(text).map(Value.integer) }
+    let separator = Locale.current.decimalSeparator ?? "."
+    guard let number = Double(text.replacingOccurrences(of: separator, with: ".")), number.isFinite else { return nil }
+    return .decimal(number)
+}
+
+private func numericText(_ value: Value) -> String {
+    switch value {
+    case .integer(let v): v.formatted(.number.grouping(.never))
+    case .decimal(let v): v.formatted(.number.grouping(.never).precision(.significantDigits(1...17)))
+    default: ""
+    }
+}
+
+private func display(_ value: Value, unit: String?) -> String {
+    guard value != .null, let unit else { return value.label }
+    return "\(value.label) \(unit)"
+}
+
+private func clamped(_ value: Double, to range: ClosedRange<Double>) -> Double {
+    min(max(value, range.lowerBound), range.upperBound)
+}
+
+func deviceSymbol(_ name: String?, fallback: String) -> String {
+    guard let name, !name.isEmpty else { return fallback }
+    #if canImport(UIKit)
+    return UIImage(systemName: name) == nil ? fallback : name
+    #else
+    return name
+    #endif
+}
+
+func emphasisColor(_ emphasis: String?) -> Color {
+    switch emphasis {
+    case "success": .green
+    case "warning": .orange
+    case "error": .red
+    default: .accentColor
     }
 }

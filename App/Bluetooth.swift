@@ -13,6 +13,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private let service = CBUUID(string: "cc5a0001-ee73-47b5-a375-27983ce8da84")
     private let requestID = CBUUID(string: "cc5a0002-ee73-47b5-a375-27983ce8da84")
     private let responseID = CBUUID(string: "cc5a0003-ee73-47b5-a375-27983ce8da84")
+    private let eventID = CBUUID(string: "cc5a0004-ee73-47b5-a375-27983ce8da84")
     private let storageKey = "savedDevices"
     private(set) var saved: [Device] = []
     private(set) var nearby: [UUID: Device] = [:]
@@ -22,7 +23,12 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private(set) var problem: String?
     private(set) var connectionStatus = "Connecting…"
     private(set) var connectionFailure: String?
-    private(set) var notice: String?
+    private(set) var messages: [OverlayMessage] = []
+    private(set) var elementStates: [String: ElementState] = [:]
+    private(set) var stateSynchronized = false
+    private(set) var edits: [String: Value] = [:]
+    private(set) var numericInput: [String: String] = [:]
+    private(set) var stale: Set<String> = []
     private(set) var descriptor: Descriptor?
     private(set) var values: [String: Value] = [:]
     private(set) var configuration: Configuration?
@@ -37,6 +43,14 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     @ObservationIgnored private var cancelling: CBPeripheral?
     @ObservationIgnored private var requestCharacteristic: CBCharacteristic?
     @ObservationIgnored private var responseCharacteristic: CBCharacteristic?
+    @ObservationIgnored private var eventCharacteristic: CBCharacteristic?
+    @ObservationIgnored private var eventFrame = Frame()
+    @ObservationIgnored private var eventTimeout: Task<Void, Never>?
+    @ObservationIgnored private var eventSubscription: CheckedContinuation<Void, Error>?
+    @ObservationIgnored private var lastEvent: UInt32?
+    @ObservationIgnored private var bufferedEvents: [DeviceEvent] = []
+    @ObservationIgnored private var stateSync: Task<Void, Never>?
+    @ObservationIgnored private var foreground = true
     @ObservationIgnored private var requestIDs = RequestIDs()
     @ObservationIgnored private var pending: Pending?
     @ObservationIgnored private var monitor: Task<Void, Never>?
@@ -95,7 +109,6 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     func close() {
         selected = nil
         connectedBefore = false
-        notice = nil
         retry?.cancel()
         if let active { cancel(active) }
         resetSession()
@@ -103,8 +116,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         problem = nil
     }
 
-    func setVisible(_ visible: Bool) {
+    func setVisible(_ visible: Bool, foreground: Bool) {
         self.visible = visible
+        self.foreground = foreground
+        if !foreground { messages = [] }
         if visible {
             scan()
             if active == nil && problem == nil { connect() }
@@ -195,6 +210,22 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         complete(.failure(LinkError.unavailable))
         requestCharacteristic = nil
         responseCharacteristic = nil
+        eventCharacteristic = nil
+        eventSubscription?.resume(throwing: LinkError.unavailable)
+        eventSubscription = nil
+        eventTimeout?.cancel()
+        eventTimeout = nil
+        eventFrame = Frame()
+        stateSync?.cancel()
+        stateSync = nil
+        lastEvent = nil
+        bufferedEvents = []
+        elementStates = [:]
+        stateSynchronized = false
+        edits = [:]
+        numericInput = [:]
+        stale = []
+        messages = []
         descriptor = nil
         configuration = nil
         fields = [:]
@@ -282,7 +313,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             disconnect(peripheral, with: error ?? LinkError.malformed)
             return
         }
-        peripheral.discoverCharacteristics([requestID, responseID], for: match)
+        peripheral.discoverCharacteristics([requestID, responseID, eventID], for: match)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -295,12 +326,21 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         }
         requestCharacteristic = request
         responseCharacteristic = response
+        eventCharacteristic = service.characteristics?.first { $0.uuid == eventID && $0.properties.contains(.indicate) }
         connectionStatus = "Subscribing to device responses…"
         peripheral.setNotifyValue(true, for: response)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard active === peripheral, characteristic === responseCharacteristic else { return }
+        guard active === peripheral else { return }
+        if characteristic === eventCharacteristic, let subscription = eventSubscription {
+            eventSubscription = nil
+            if let error { subscription.resume(throwing: error) }
+            else if characteristic.isNotifying { subscription.resume() }
+            else { subscription.resume(throwing: LinkError.unavailable) }
+            return
+        }
+        guard characteristic === responseCharacteristic else { return }
         guard error == nil, characteristic.isNotifying else {
             disconnect(peripheral, with: error ?? LinkError.unavailable)
             return
@@ -312,19 +352,40 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         let session = generation
         connectionStatus = "Loading the device interface…"
         do {
-            let description: Descriptor = try await request("device.describe", Empty?.none)
-            guard generation == session else { return }
-            guard description.isSupported else {
-                throw LinkError.incompatible(description.protocolMajor, description.protocolMinor,
-                                             description.schemaMajor, description.schemaMinor)
+            let header: DescriptorHeader = try await request("device.describe", Empty?.none)
+            try checkSession(session)
+            guard header.isSupported else {
+                throw LinkError.incompatible(header.protocolMajor, header.protocolMinor, header.schemaMajor, header.schemaMinor)
             }
+            // A legacy device can still answer describe and get a clear version error.
+            guard let eventCharacteristic, let active else {
+                throw LinkError.unsupportedContent("This device is missing the UI 1.2 event characteristic.")
+            }
+            try await withCheckedThrowingContinuation { continuation in
+                eventSubscription = continuation
+                active.setNotifyValue(true, for: eventCharacteristic)
+            }
+            try checkSession(session)
+            var tabs = header.tabs ?? []
+            var page = PageCursor(header.nextCursor)
+            while let cursor = try page.next() {
+                guard let revision = header.revision, !revision.isEmpty else { throw LinkError.malformed }
+                let result: DescriptorPage = try await request("ui.describe_page", DescriptorPageParameters(revision: revision, cursor: cursor))
+                try checkSession(session)
+                guard result.revision == revision else { throw LinkError.malformed }
+                tabs += result.tabs
+                page.cursor = result.nextCursor
+            }
+            let description = try Descriptor(header: header, fragments: tabs)
             if description.items.contains(where: { $0.kind == "setting" }) {
                 connectionStatus = "Reading device settings…"
                 let result: Configuration = try await request("config.get", Empty?.none)
-                guard generation == session else { return }
+                try checkSession(session)
                 configuration = result
             }
             descriptor = description
+            try await synchronizeState(session: session)
+            try checkSession(session)
             if var device = selected {
                 device.name = description.name
                 saved.removeAll { $0.id == device.id }
@@ -336,24 +397,29 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             connectionFailure = nil
             ready = true
             connectionTimeout?.cancel()
+            if !stateSynchronized { scheduleStateSync() }
         } catch {
             guard generation == session, let active else { return }
-            if case LinkError.incompatible = error {
+            switch error {
+            case LinkError.incompatible, LinkError.unsupportedContent:
                 problem = error.localizedDescription
-                connectionTimeout?.cancel()
-            } else {
+                cancel(active)
+                resetSession()
+            default:
                 disconnect(active, with: error)
             }
         }
     }
 
-    private func request<P: Encodable, R: Decodable>(_ method: String, _ params: P?) async throws -> R {
+    func request<P: Encodable, R: Decodable>(_ method: String, _ params: P?,
+                                             success: String? = nil, check: (() -> Bool)? = nil) async throws -> R {
         let session = generation
         while pending != nil {
             try await Task.sleep(for: .milliseconds(25))
             guard generation == session else { throw LinkError.unavailable }
         }
-        try Task.checkCancellation()
+        try checkSession(session)
+        guard check?() != false else { throw CancellationError() }
         guard active != nil, requestCharacteristic != nil else { throw LinkError.unavailable }
         let id = try requestIDs.next()
         let data = try Frame.encode(JSONEncoder().encode(Request(id: id, method: method, params: params)))
@@ -368,12 +434,13 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             pending = Pending(continuation: continuation, data: data, timeout: timeout)
             writeNext()
         }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let reply = try decoder.decode(Response<R>.self, from: body)
+        try checkSession(session, cancel: false)
+        let reply = try decoder().decode(Response<R>.self, from: body)
         guard reply.v == 1, reply.id == id else { throw LinkError.malformed }
-        if let error = reply.error { throw error }
+        if let error = reply.error { throw RPCFailure(error: error, message: reply.message) }
         guard let result = reply.result else { throw LinkError.malformed }
+        if let message = reply.message { enqueue(message, fallback: .info) }
+        else if let success { enqueue(success, severity: .success, automatic: true) }
         return result
     }
 
@@ -399,7 +466,12 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard active === peripheral, characteristic === responseCharacteristic, pending != nil else { return }
+        guard active === peripheral else { return }
+        if characteristic === eventCharacteristic {
+            receiveEventFragment(characteristic.value, error: error)
+            return
+        }
+        guard characteristic === responseCharacteristic, pending != nil else { return }
         do {
             if let error { throw error }
             guard let bytes = characteristic.value else { throw LinkError.malformed }
@@ -419,65 +491,257 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         operation.continuation.resume(with: result)
     }
 
+    private func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+
+    func checkSession(_ session: Int, cancel: Bool = true) throws {
+        if cancel { try Task.checkCancellation() }
+        guard generation == session else { throw LinkError.unavailable }
+    }
+
+    private func receiveEventFragment(_ data: Data?, error: Error?) {
+        do {
+            if let error { throw error }
+            guard let data else { throw LinkError.malformed }
+            if let body = try eventFrame.append(data) {
+                eventFrame = Frame()
+                eventTimeout?.cancel()
+                eventTimeout = nil
+                let event = try decoder().decode(DeviceEvent.self, from: body)
+                guard event.valid else { throw LinkError.malformed }
+                receive(event)
+            } else if eventTimeout == nil {
+                eventTimeout = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(12))
+                    guard !Task.isCancelled, let self, let active = self.active else { return }
+                    self.disconnect(active, with: LinkError.timeout)
+                }
+            }
+        } catch {
+            if let active { disconnect(active, with: error) }
+        }
+    }
+
+    private func receive(_ event: DeviceEvent) {
+        if let lastEvent, event.sequence <= lastEvent { return }
+        if stateSynchronized, let lastEvent, event.sequence > lastEvent,
+           event.sequence - lastEvent == 1 {
+            apply(event)
+            return
+        }
+        if bufferedEvents.contains(where: { $0.sequence == event.sequence }) { return }
+        guard bufferedEvents.count < 64 else {
+            if let active { disconnect(active, with: LinkError.malformed) }
+            return
+        }
+        // Preserve whether a message was eligible to display when it arrived.
+        if event.type != "message" || foreground {
+            bufferedEvents.append(event)
+        } else {
+            bufferedEvents.append(DeviceEvent(v: event.v, sequence: event.sequence, type: event.type,
+                                              message: nil, states: nil))
+        }
+        stateSynchronized = false
+        if ready { scheduleStateSync() }
+    }
+
+    private func synchronizeState(session: Int) async throws {
+        let snapshot: UISnapshot = try await request("ui.state", Empty?.none)
+        try checkSession(session)
+        var states = snapshot.states
+        var pages = PageCursor(snapshot.nextCursor)
+        while let cursor = try pages.next() {
+            let page: UISnapshot = try await request("ui.state_page", UIStateParameters(eventSequence: snapshot.eventSequence, cursor: cursor))
+            try checkSession(session)
+            guard page.eventSequence == snapshot.eventSequence, Set(states.keys).isDisjoint(with: page.states.keys) else {
+                throw LinkError.malformed
+            }
+            states.merge(page.states) { current, _ in current }
+            pages.cursor = page.nextCursor
+        }
+        lastEvent = snapshot.eventSequence
+        elementStates = states
+        discardUnavailableEdits()
+        let events = bufferedEvents
+        bufferedEvents = []
+        for event in events {
+            if event.sequence <= (lastEvent ?? 0) {
+                // A snapshot supersedes state deltas, but cannot carry notices.
+                if let message = event.message { enqueue(message, fallback: .info) }
+                continue
+            }
+            guard event.sequence - (lastEvent ?? 0) == 1, bufferedEvents.isEmpty else {
+                bufferedEvents.append(event)
+                continue
+            }
+            apply(event)
+        }
+        stateSynchronized = bufferedEvents.isEmpty
+    }
+
+    private func scheduleStateSync() {
+        guard stateSync == nil else { return }
+        let session = generation
+        stateSync = Task { [weak self] in
+            guard let self else { return }
+            do {
+                for _ in 0..<3 {
+                    try await self.synchronizeState(session: session)
+                    if self.stateSynchronized { break }
+                }
+                guard self.stateSynchronized else { throw LinkError.malformed }
+                self.stateSync = nil
+            } catch {
+                guard self.generation == session, let active = self.active else { return }
+                self.stateSync = nil
+                self.disconnect(active, with: error)
+            }
+        }
+    }
+
+    private func apply(_ event: DeviceEvent) {
+        lastEvent = event.sequence
+        if let states = event.states {
+            elementStates.merge(states) { _, next in next }
+            discardUnavailableEdits()
+        }
+        if let message = event.message { enqueue(message, fallback: .info) }
+    }
+
+    private func discardUnavailableEdits() {
+        let allowed = descriptor?.availability(of: elementStates) ?? []
+        edits = edits.filter { allowed.contains($0.key) }
+        numericInput = numericInput.filter { allowed.contains($0.key) }
+    }
+
+    func isAvailable(_ id: String) -> Bool {
+        ready && stateSynchronized && descriptor?.availability(of: elementStates).contains(id) == true
+    }
+
+    func updateDraft(_ value: Value?, for item: Item) {
+        guard !busy, isAvailable(item.id) else { return }
+        if value == configuration?.values[item.id] { edits[item.id] = nil }
+        else { edits[item.id] = value }
+    }
+
+    func updateNumericInput(_ text: String, value: Value?, for item: Item) {
+        guard !busy, isAvailable(item.id) else { return }
+        numericInput[item.id] = text
+        updateDraft(value, for: item)
+    }
+
+    func dismissMessage(_ id: UUID) {
+        guard messages.first?.id == id else { return }
+        messages.removeFirst()
+    }
+
+    private func enqueue(_ message: DeviceMessage, fallback: OverlayMessage.Severity) {
+        enqueue(message.text, severity: message.severity.flatMap(OverlayMessage.Severity.init(rawValue:)) ?? fallback,
+                automatic: message.dismiss.map { $0 == "automatic" } ?? (fallback == .success || fallback == .info))
+    }
+
+    func enqueue(_ text: String, severity: OverlayMessage.Severity, automatic: Bool) {
+        guard foreground, selected != nil, !text.isEmpty else { return }
+        if messages.count == 64 { return }
+        messages.append(OverlayMessage(text: text, severity: severity, automatic: automatic))
+    }
+
+    private func report(_ error: Error) {
+        if let message = (error as? RPCFailure)?.message { enqueue(message, fallback: .error) }
+        else { enqueue(error.localizedDescription, severity: .error, automatic: false) }
+    }
+
     func refresh() async {
         guard ready, !busy else { return }
         let session = generation
         do {
             let result: Snapshot = try await request("status.get", Empty?.none)
-            if generation == session { values = result.values }
+            if generation == session {
+                values = result.values
+                stale = Set(result.stale ?? [])
+            }
         } catch {
-            if generation == session, !Task.isCancelled { notice = error.localizedDescription }
+            if generation == session, !Task.isCancelled {
+                stale = Set(values.keys)
+            }
         }
     }
 
-    func save(_ edits: [String: Value]) async -> Bool {
-        guard ready, !busy, !edits.isEmpty, let configuration else { return false }
+    func save() async {
+        guard ready, stateSynchronized, !busy, !edits.isEmpty, let configuration else { return }
         busy = true
         fields = [:]
-        notice = nil
         let session = generation
+        let draft = edits
         defer { if generation == session { busy = false } }
         do {
-            let result: Configuration = try await request("config.patch", SaveParameters(revision: configuration.revision, values: edits))
-            guard generation == session else { return false }
+            let result: Configuration = try await request(
+                "config.patch", SaveParameters(revision: configuration.revision, values: draft),
+                success: "Settings saved.", check: { self.stateSynchronized && self.edits == draft })
+            try checkSession(session, cancel: false)
             self.configuration = result
-            notice = "Settings saved."
-            return true
+            edits = [:]
+            numericInput = [:]
+        } catch is CancellationError {
+            if generation == session { enqueue("Settings changed before Save. Review the remaining edits.", severity: .warning, automatic: false) }
         } catch {
-            guard generation == session else { return false }
-            if let failure = error as? DeviceFailure {
+            guard generation == session else { return }
+            if let failure = (error as? RPCFailure)?.error {
                 fields = failure.fields ?? [:]
                 if failure.code == "revision_conflict" {
                     do {
                         let latest: Configuration = try await request("config.get", Empty?.none)
-                        guard generation == session else { return false }
+                        try checkSession(session)
                         self.configuration = latest
-                        notice = "Settings changed on the device. Review your edits before saving again."
-                    } catch { if generation == session { notice = error.localizedDescription } }
-                    return false
+                        enqueue("Settings changed on the device. Review your edits before saving again.", severity: .warning, automatic: false)
+                    } catch { if generation == session { report(error) } }
+                    return
                 }
             }
-            notice = error.localizedDescription
-            return false
+            report(error)
         }
     }
 
-    func invoke(_ item: Item) async {
-        guard ready, !busy else { return }
+    func invoke(_ label: String, parameters: ActionParameters) async {
+        guard ready, stateSynchronized, !busy else { return }
+        if parameters.object == nil, !isAvailable(parameters.action) { return }
         busy = true
-        notice = nil
+        let session = generation
+        let device = selected?.id
+        defer { if generation == session { busy = false } }
+        do {
+            let _: Empty = try await request("action.invoke", parameters, success: "\(label) completed.", check: {
+                self.stateSynchronized && (parameters.object != nil || self.isAvailable(parameters.action))
+            })
+        } catch is CancellationError {
+            return
+        } catch {
+            guard selected?.id == device, device != nil else { return }
+            if generation != session {
+                enqueue("Connection interrupted. The outcome of “\(label)” is unknown.", severity: .warning, automatic: false)
+            } else {
+                report(error)
+            }
+        }
+    }
+
+    func setLive(_ item: Item, value: Value) async {
+        guard isAvailable(item.id), !busy else { return }
+        busy = true
         let session = generation
         defer { if generation == session { busy = false } }
         do {
-            let _: Empty = try await request("action.invoke", ActionParameters(action: item.id))
-            if generation == session { notice = "\(item.label) completed." }
+            let result: LiveResult = try await request("control.set", LiveParameters(control: item.id, value: value),
+                                                       check: { self.isAvailable(item.id) })
+            try checkSession(session, cancel: false)
+            values[item.id] = result.value
+        } catch is CancellationError {
+            return
         } catch {
-            guard selected != nil else { return }
-            if generation != session {
-                notice = "Connection interrupted. The outcome of “\(item.label)” is unknown."
-            } else {
-                notice = error.localizedDescription
-            }
+            if generation == session { report(error) }
         }
     }
 }

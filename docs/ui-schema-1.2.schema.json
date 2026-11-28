@@ -1,0 +1,570 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ESP32BLE UI schema 1.2 descriptor and pages",
+  "description": "Validates the result member of device.describe or ui.describe_page. See ui-schema-1.2.md for cross-page, transport, and runtime constraints.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/descriptor"
+    },
+    {
+      "$ref": "#/$defs/page"
+    }
+  ],
+  "$defs": {
+    "descriptor": {
+      "type": "object",
+      "properties": {
+        "protocol_major": {
+          "const": 1
+        },
+        "protocol_minor": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "schema_major": {
+          "const": 1
+        },
+        "schema_minor": {
+          "const": 2
+        },
+        "device_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tab"
+          }
+        }
+      },
+      "required": [
+        "protocol_major",
+        "protocol_minor",
+        "schema_major",
+        "schema_minor",
+        "device_type",
+        "name"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "next_cursor": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "next_cursor"
+            ]
+          },
+          "then": {
+            "required": [
+              "revision"
+            ]
+          }
+        }
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "tabs"
+          ]
+        },
+        {
+          "properties": {
+            "next_cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "next_cursor"
+          ]
+        }
+      ]
+    },
+    "page": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tab"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "revision",
+        "tabs"
+      ],
+      "not": {
+        "required": [
+          "schema_major"
+        ]
+      }
+    },
+    "tab": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "content",
+            "map"
+          ]
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/group"
+          }
+        },
+        "map": {
+          "$ref": "#/$defs/map"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "map"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "map"
+            ],
+            "not": {
+              "required": [
+                "groups"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "content"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "groups"
+            ],
+            "not": {
+              "required": [
+                "map"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "group": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "subsections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/subsection"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ]
+    },
+    "subsection": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "collapsible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "items"
+      ]
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mark": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "help": {
+          "type": "string",
+          "minLength": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "emphasis": {
+          "enum": [
+            "success",
+            "warning",
+            "error"
+          ]
+        },
+        "optional": {
+          "type": "boolean"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "choices": {
+          "type": "array",
+          "items": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "refresh_interval_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "anyOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "action"
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "status"
+            },
+            "type": {
+              "enum": [
+                "text",
+                "integer",
+                "decimal",
+                "toggle",
+                "choice",
+                "metric",
+                "badge",
+                "gauge",
+                "progress"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "setting"
+            },
+            "type": {
+              "enum": [
+                "text",
+                "multiline",
+                "integer",
+                "decimal",
+                "toggle",
+                "choice",
+                "slider",
+                "stepper"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "live"
+            },
+            "type": {
+              "const": "slider"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "chart"
+            },
+            "mark": {
+              "enum": [
+                "line",
+                "area",
+                "bar",
+                "point"
+              ]
+            }
+          },
+          "required": [
+            "mark"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "status",
+                "chart",
+                "display"
+              ]
+            },
+            "optional": {
+              "const": true
+            }
+          },
+          "required": [
+            "optional"
+          ]
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "slider",
+                  "stepper",
+                  "gauge",
+                  "progress"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "min",
+              "max"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "stepper"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "step"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "setting"
+              },
+              "type": {
+                "const": "choice"
+              }
+            },
+            "required": [
+              "kind",
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "choices"
+            ]
+          }
+        }
+      ]
+    },
+    "coordinate": {
+      "type": "object",
+      "properties": {
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        }
+      },
+      "required": [
+        "latitude",
+        "longitude"
+      ]
+    },
+    "map": {
+      "type": "object",
+      "properties": {
+        "refresh_interval_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "center": {
+          "$ref": "#/$defs/coordinate"
+        },
+        "span_degrees": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 180
+        },
+        "follow_marker_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        }
+      },
+      "required": [
+        "refresh_interval_ms"
+      ]
+    }
+  }
+}
