@@ -48,3 +48,41 @@ ESP32BLE 1.4 allows up to 15 seconds for each connection, discovery, or subscrip
 2. Reconnect with the same revision. Verify that only the short describe response is sent and the app reads fresh state.
 3. Change a UI field and reconnect. Verify that the new revision triggers a full transfer, including continuation pages.
 4. Exercise a restart and a device downgrade or legacy connection. Verify that identical 1.4 firmware returns the same token and earlier firmware still loads its full descriptor.
+
+## Optional on-demand A-GPS download
+
+Firmware can ask ESP32BLE to fetch a URL and pass the response bytes back over the existing owner-only BLE connection. The iPhone makes the HTTPS request. This extension adds no descriptor field, settings control, or endpoint preference. A firmware-defined action, timer, or other trigger can emit the request.
+
+Deploy an ESP32BLE build with this extension before enabling the firmware trigger. Older 1.4 app builds can disconnect when they receive the new event type.
+
+### Tracker firmware implementation
+
+1. Once the app has opened the device screen and completed session setup, allocate the next event sequence and send an event on the existing event characteristic. To support a user-triggered download, put a normal action in the descriptor and emit this event after accepting that action. When using a timer, wait until after the app has read `ui.state` and allow for setup to complete.
+2. Record the sequence as a pending transfer, scoped to the physical connection. Keep at most one pending transfer per connection. Set an inactivity timeout (60 seconds suggested), renew it as chunks arrive, and clear partial data on disconnect or timeout. If a download needs to be retried, emit a new event with a fresh sequence. The app processes requests received while the device session is ready, and drops requests received during setup or while a previous download is still in progress.
+3. Implement `agps.chunk` and `agps.error` on the existing RPC characteristic. Use the normal RPC envelope and request IDs. The `sequence` in params is the originating event sequence, independent of the RPC ID. Include the event in the same monotonically increasing sequence as UI state and message events. The request is transient and must not appear in `ui.state`.
+4. For each chunk, validate the pending sequence, strict Base64, byte offset, and total before accepting it. The total must be stable and within the firmware buffer limit as well as the protocol limit. Stage chunks contiguously starting at offset zero. Reply promptly with `result: {}` after accepting a chunk so the app can send the next one. Any RPC error stops the transfer. On the final chunk, validate the complete payload before queueing it for UART. Use the existing overlay event for asynchronous success or failure feedback if desired.
+5. For the NEO-6M, the current service returns concatenated legacy `UBX-AID-EPH` frames. Validate sync, class/ID, length, checksum, and PRN before forwarding. Each frame is 112 bytes. A 32-satellite response is 3,584 bytes, or about 3.7 seconds over 9600 baud 8N1. Keep the BLE handler responsive while writing GPS serial data. If supplying `UBX-AID-INI`, prepare it separately using fresh time and approximate position, then send it with the ephemerides. Receiver acceptance of synthesized HOW and the time-to-first-fix improvement still need a hardware test.
+
+The event has this shape. Replace the example with the raw binary HTTPS endpoint configured by the firmware.
+
+```json
+{"v":1,"sequence":42,"type":"agps_request","url":"https://example.com/agps.ubx"}
+```
+
+The app makes one GET and accepts HTTP 200 with 1–65,536 response bytes. It follows HTTPS redirects and requires normal iOS certificate trust. It uses no persistent HTTP cache, cookies, or stored credentials. The HTTP request has a 15-second inactivity timeout and a 30-second resource timeout. The app relays the body as opaque bytes.
+
+```json
+{"v":1,"id":57,"method":"agps.chunk","params":{"sequence":42,"offset":0,"total":2,"data":"AQI="}}
+{"v":1,"id":57,"result":{}}
+```
+
+`offset` and `total` are byte counts before Base64 encoding. Chunks contain 1,024 raw bytes except for the possibly shorter final chunk. Completion is signaled when `offset + decoded length == total`. Every chunk fits inside the existing 4,096-byte JSON body limit.
+
+On a download failure the app sends this RPC and expects an empty result. Discard the pending transfer and report or retry as appropriate.
+
+```json
+{"v":1,"id":57,"method":"agps.error","params":{"sequence":42,"code":"http"}}
+{"v":1,"id":57,"result":{}}
+```
+
+Codes are `invalid_url` for a malformed or disallowed source URL, `http` for an unsuccessful HTTP response, `size` for an empty or oversized body, and `network` for a transport failure, including timeout. If the link drops or a chunk RPC fails, firmware should rely on disconnect cleanup or its transfer timeout. There is no automatic replay across reconnects.

@@ -227,6 +227,7 @@ struct DescriptorPageParameters: Encodable {
 
 struct Descriptor {
     let name: String
+    let schemaMinor: Int
     let tabs: [DeviceTab]
     let omissions: Int
 
@@ -235,6 +236,7 @@ struct Descriptor {
             throw LinkError.incompatible(header.protocolMajor, header.protocolMinor, header.schemaMajor, header.schemaMinor)
         }
         guard !header.name.isEmpty, !fragments.isEmpty else { throw LinkError.unsupportedContent("Missing required device tabs or name.") }
+        schemaMinor = header.schemaMinor
         var tabs: [DeviceTab] = []
         for fragment in fragments {
             if let previous = tabs.last, previous.id == fragment.id {
@@ -341,11 +343,29 @@ struct DeviceEvent: Decodable {
     let type: String
     let message: DeviceMessage?
     let states: [String: ElementState]?
+    let url: String?
 
     var valid: Bool {
-        v == 1 && sequence > 0 &&
-            (type == "message" ? message != nil : type == "ui_state" && states != nil)
+        guard v == 1, sequence > 0 else { return false }
+        switch type {
+        case "message": return message != nil
+        case "ui_state": return states != nil
+        case "agps_request": return url != nil
+        default: return false
+        }
     }
+}
+
+struct AGPSChunk: Encodable {
+    let sequence: UInt32
+    let offset: Int
+    let total: Int
+    let data: Data
+}
+
+struct AGPSFailure: Encodable {
+    let sequence: UInt32
+    let code: String
 }
 
 struct DeviceMessage: Decodable {

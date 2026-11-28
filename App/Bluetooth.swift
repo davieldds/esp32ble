@@ -8,6 +8,20 @@ struct Device: Identifiable, Codable, Hashable {
     var name: String
 }
 
+private final class AGPSRedirects: NSObject, URLSessionTaskDelegate {
+    static func allows(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host?.isEmpty == false &&
+            url.user == nil && url.password == nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        guard let url = request.url, Self.allows(url) else { return nil }
+        return request
+    }
+}
+
 @MainActor
 @Observable
 final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
@@ -53,6 +67,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     @ObservationIgnored private var lastEvent: UInt32?
     @ObservationIgnored private var bufferedEvents: [DeviceEvent] = []
     @ObservationIgnored private var stateSync: Task<Void, Never>?
+    @ObservationIgnored private var agpsTransfer: Task<Void, Never>?
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var requestIDs = RequestIDs()
     @ObservationIgnored private var pending: Pending?
@@ -243,6 +258,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         eventFrame = Frame()
         stateSync?.cancel()
         stateSync = nil
+        agpsTransfer?.cancel()
+        agpsTransfer = nil
         lastEvent = nil
         bufferedEvents = []
         elementStates = [:]
@@ -655,6 +672,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         if let lastEvent, event.sequence <= lastEvent { return }
         if bufferedEvents.contains(where: { $0.sequence == event.sequence }) { return }
         if let message = event.message { enqueue(message, fallback: .info) }
+        if event.type == "agps_request", ready, descriptor?.schemaMinor == 4, let url = event.url {
+            startAGPSDownload(url, sequence: event.sequence)
+        }
         if stateSynchronized, let lastEvent, event.sequence > lastEvent,
            event.sequence - lastEvent == 1 {
             apply(event)
@@ -664,10 +684,74 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             if let active { disconnect(active, with: LinkError.malformed) }
             return
         }
-        // Notices are displayed immediately; only state and sequence await the snapshot.
+        // Handle transient events on receipt; only state and sequence await the snapshot.
         bufferedEvents.append(event)
         stateSynchronized = false
         if ready { scheduleStateSync() }
+    }
+
+    private func startAGPSDownload(_ url: String, sequence: UInt32) {
+        guard agpsTransfer == nil else { return }
+        let session = generation
+        agpsTransfer = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.generation == session { self.agpsTransfer = nil } }
+            let bytes: Data
+            do {
+                bytes = try await Self.downloadAGPS(url)
+            } catch {
+                guard !Task.isCancelled, self.generation == session else { return }
+                let failure = AGPSFailure(sequence: sequence, code: (error as? AGPSDownloadError)?.rawValue ?? "network")
+                do {
+                    let _: Empty = try await self.request("agps.error", failure)
+                } catch {
+                    self.logger.debug("Could not deliver A-GPS download error")
+                }
+                return
+            }
+            do {
+                for offset in stride(from: 0, to: bytes.count, by: 1024) {
+                    try self.checkSession(session)
+                    let chunk = AGPSChunk(sequence: sequence, offset: offset, total: bytes.count,
+                                          data: bytes.subdata(in: offset..<min(offset + 1024, bytes.count)))
+                    let _: Empty = try await self.request("agps.chunk", chunk)
+                }
+            } catch {
+                self.logger.debug("A-GPS transfer interrupted")
+            }
+        }
+    }
+
+    private enum AGPSDownloadError: String, Error {
+        case invalidURL = "invalid_url"
+        case http, size
+    }
+
+    private static func downloadAGPS(_ source: String) async throws -> Data {
+        guard let url = URL(string: source), AGPSRedirects.allows(url) else {
+            throw AGPSDownloadError.invalidURL
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: configuration, delegate: AGPSRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (stream, response) = try await session.bytes(from: url)
+        guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
+            throw AGPSDownloadError.http
+        }
+        let maximum = 64 * 1024
+        guard response.expectedContentLength <= maximum else { throw AGPSDownloadError.size }
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < maximum else { throw AGPSDownloadError.size }
+            data.append(byte)
+        }
+        guard !data.isEmpty else { throw AGPSDownloadError.size }
+        return data
     }
 
     private func synchronizeState(session: Int) async throws {
