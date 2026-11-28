@@ -8,11 +8,12 @@ struct DeviceMap: View {
     let definition: MapDefinition
     let selected: Bool
     @Environment(\.scenePhase) private var scenePhase
-    @Namespace private var mapScope
     @State private var locationManager = CLLocationManager()
     @State private var data = MapData()
-    @State private var camera: MapCameraPosition = .automatic
+    @State private var camera: MapCameraPosition = .rect(.world)
     @State private var cameraInitialized = false
+    @State private var triedLocationFallback = false
+    @State private var showLocationSettings = false
     @State private var following = false
     @State private var detailID: String?
     @State private var failure: String?
@@ -26,7 +27,7 @@ struct DeviceMap: View {
 
     var body: some View {
         MapReader { proxy in
-            Map(position: $camera, scope: mapScope) {
+            Map(position: $camera) {
                 if selected { UserAnnotation() }
                 ForEach(data.drawingOrder.filter { $0.kind != "marker" }) { object in
                     shape(object)
@@ -51,8 +52,8 @@ struct DeviceMap: View {
             }
             .simultaneousGesture(SpatialTapGesture().onEnded { select(at: $0.location, proxy: proxy) })
         }
-        .onChange(of: camera) { _, position in
-            if position.positionedByUser || position.followsUserLocation {
+        .onChange(of: camera.positionedByUser) { _, byUser in
+            if byUser {
                 following = false
                 cameraInitialized = true
             }
@@ -70,8 +71,11 @@ struct DeviceMap: View {
         }
         .overlay(alignment: .topTrailing) {
             VStack(alignment: .trailing, spacing: 8) {
-                MapUserLocationButton(scope: mapScope)
-                    .accessibilityLabel("Center on My Location")
+                Button("My Location", systemImage: camera.followsUserLocation ? "location.fill" : "location") {
+                    centerOnUser()
+                }
+                .buttonStyle(.glass)
+                .accessibilityHint("Centers the map on your iPhone")
                 if currentMarker != nil {
                     Button(following ? "Stop Following" : "Follow", systemImage: following ? "location.fill" : "location") {
                         following.toggle()
@@ -92,6 +96,11 @@ struct DeviceMap: View {
                     }
                 }
             }
+        }
+        .alert("Location Access Unavailable", isPresented: $showLocationSettings) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Check Location Services in Settings to center the map on your iPhone.")
         }
         .accessibilityActions {
             ForEach(data.drawingOrder.filter { $0.kind == "circle" || $0.kind == "polygon" }) { area in
@@ -140,6 +149,21 @@ struct DeviceMap: View {
         detailID = candidates.first(where: { $0.contains(coordinate) })?.id
     }
 
+    private func centerOnUser() {
+        switch locationManager.authorizationStatus {
+        case .denied, .restricted:
+            showLocationSettings = true
+            return
+        case .notDetermined:
+            locationManager.requestWhenInUseAuthorization()
+        default:
+            break
+        }
+        following = false
+        cameraInitialized = true
+        camera = .userLocation(fallback: camera.fallbackPosition ?? camera)
+    }
+
     private func followMarker() {
         guard let center = currentMarker?.coordinate else { following = false; return }
         let span = camera.region?.span ?? startingSpan
@@ -164,9 +188,14 @@ struct DeviceMap: View {
                 }
                 try bluetooth.checkSession(session)
                 data = next
-                if !cameraInitialized, !next.objects.isEmpty || definition.center != nil {
-                    setInitialCamera(for: next.objects)
-                    cameraInitialized = true
+                if !cameraInitialized {
+                    if !next.objects.isEmpty || definition.center != nil {
+                        setInitialCamera(for: next.objects)
+                        cameraInitialized = true
+                    } else if !triedLocationFallback {
+                        triedLocationFallback = true
+                        camera = .userLocation(fallback: .rect(.world))
+                    }
                 }
                 failure = nil
             } catch is CancellationError {
