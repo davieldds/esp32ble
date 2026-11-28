@@ -405,6 +405,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
                 problem = error.localizedDescription
                 cancel(active)
                 resetSession()
+            case is DecodingError:
+                problem = "The device sent data that does not match UI schema 1.2."
+                cancel(active)
+                resetSession()
             default:
                 disconnect(active, with: error)
             }
@@ -527,23 +531,19 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     private func receive(_ event: DeviceEvent) {
         if let lastEvent, event.sequence <= lastEvent { return }
+        if bufferedEvents.contains(where: { $0.sequence == event.sequence }) { return }
+        if let message = event.message { enqueue(message, fallback: .info) }
         if stateSynchronized, let lastEvent, event.sequence > lastEvent,
            event.sequence - lastEvent == 1 {
             apply(event)
             return
         }
-        if bufferedEvents.contains(where: { $0.sequence == event.sequence }) { return }
         guard bufferedEvents.count < 64 else {
             if let active { disconnect(active, with: LinkError.malformed) }
             return
         }
-        // Preserve whether a message was eligible to display when it arrived.
-        if event.type != "message" || foreground {
-            bufferedEvents.append(event)
-        } else {
-            bufferedEvents.append(DeviceEvent(v: event.v, sequence: event.sequence, type: event.type,
-                                              message: nil, states: nil))
-        }
+        // Notices are displayed immediately; only state and sequence await the snapshot.
+        bufferedEvents.append(event)
         stateSynchronized = false
         if ready { scheduleStateSync() }
     }
@@ -568,11 +568,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         let events = bufferedEvents
         bufferedEvents = []
         for event in events {
-            if event.sequence <= (lastEvent ?? 0) {
-                // A snapshot supersedes state deltas, but cannot carry notices.
-                if let message = event.message { enqueue(message, fallback: .info) }
-                continue
-            }
+            if event.sequence <= (lastEvent ?? 0) { continue }
             guard event.sequence - (lastEvent ?? 0) == 1, bufferedEvents.isEmpty else {
                 bufferedEvents.append(event)
                 continue
@@ -608,7 +604,6 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             elementStates.merge(states) { _, next in next }
             discardUnavailableEdits()
         }
-        if let message = event.message { enqueue(message, fallback: .info) }
     }
 
     private func discardUnavailableEdits() {

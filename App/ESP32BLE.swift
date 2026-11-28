@@ -225,9 +225,11 @@ private struct ContentTab: View {
                         ForEach(group.subsections ?? []) { section in
                             if bluetooth.elementStates[section.id]?.visible != false {
                                 subsection(section)
+                                    .disabled(bluetooth.elementStates[section.id]?.enabled == false)
                             }
                         }
                     }
+                    .disabled(bluetooth.elementStates[group.id]?.enabled == false)
                 }
             }
         }
