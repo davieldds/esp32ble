@@ -20,6 +20,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private(set) var selected: Device?
     private(set) var ready = false
     private(set) var problem: String?
+    private(set) var connectionStatus = "Connecting…"
+    private(set) var connectionFailure: String?
     private(set) var notice: String?
     private(set) var descriptor: Descriptor?
     private(set) var values: [String: Value] = [:]
@@ -32,9 +34,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     @ObservationIgnored private var candidates: [UUID: CBPeripheral] = [:]
     @ObservationIgnored private var sightings: [UUID: Date] = [:]
     @ObservationIgnored private var active: CBPeripheral?
+    @ObservationIgnored private var cancelling: CBPeripheral?
     @ObservationIgnored private var requestCharacteristic: CBCharacteristic?
     @ObservationIgnored private var responseCharacteristic: CBCharacteristic?
-    @ObservationIgnored private var sequence: UInt32 = 0
+    @ObservationIgnored private var requestIDs = RequestIDs()
     @ObservationIgnored private var pending: Pending?
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var retry: Task<Void, Never>?
@@ -84,6 +87,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         guard selected == nil else { return }
         selected = device
         connectedBefore = isSaved(device)
+        connectionFailure = nil
+        connectionStatus = "Connecting…"
         connect()
     }
 
@@ -92,11 +97,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         connectedBefore = false
         notice = nil
         retry?.cancel()
-        let previous = active
-        active = nil
+        if let active { cancel(active) }
         resetSession()
+        connectionFailure = nil
         problem = nil
-        if let previous { central.cancelPeripheralConnection(previous) }
     }
 
     func setVisible(_ visible: Bool) {
@@ -145,12 +149,22 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     }
 
     private func connect() {
-        guard visible, state == .poweredOn, let selected, active == nil else { return }
+        guard visible, let selected, active == nil, problem == nil else { return }
+        guard state == .poweredOn else {
+            connectionStatus = "Waiting for Bluetooth…"
+            return
+        }
+        guard cancelling == nil else {
+            connectionStatus = "Finishing the previous connection…"
+            return
+        }
         guard let p = candidates[selected.id] ?? central.retrievePeripherals(withIdentifiers: [selected.id]).first else {
+            connectionStatus = "Looking for the device…"
             scheduleReconnect()
             return
         }
-        problem = nil
+        retry?.cancel()
+        connectionStatus = connectionFailure == nil ? "Connecting…" : "Reconnecting…"
         active = p
         p.delegate = self
         central.connect(p, options: nil)
@@ -181,7 +195,6 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         complete(.failure(LinkError.unavailable))
         requestCharacteristic = nil
         responseCharacteristic = nil
-        sequence = 0
         descriptor = nil
         configuration = nil
         fields = [:]
@@ -189,13 +202,42 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         busy = false
     }
 
-    private func disconnect(_ p: CBPeripheral, with error: Error) {
-        guard active === p else { return }
+    private func cancel(_ peripheral: CBPeripheral) {
+        // Core Bluetooth finishes cancellation asynchronously. Keep its callback
+        // separate from the next connection, which may reuse this same object.
+        cancelling = peripheral
         active = nil
+        central.cancelPeripheralConnection(peripheral)
+    }
+
+    private func disconnect(_ peripheral: CBPeripheral, with error: Error) {
+        guard active === peripheral else { return }
+        cancel(peripheral)
+        handleConnectionLoss(error)
+    }
+
+    private func handleConnectionLoss(_ error: Error) {
+        let stage = connectionStatus.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+        connectionFailure = "\(stage): \(error.localizedDescription)"
         resetSession()
-        central.cancelPeripheralConnection(p)
-        if connectedBefore { scheduleReconnect() }
-        else { problem = "\(error.localizedDescription) Check pairing in Settings → Bluetooth." }
+        if connectedBefore {
+            connectionStatus = "Reconnecting…"
+            scheduleReconnect()
+        } else {
+            problem = "\(connectionFailure ?? error.localizedDescription) Check pairing in Settings → Bluetooth."
+        }
+    }
+
+    private func connectionEnded(_ peripheral: CBPeripheral, error: Error?) {
+        if cancelling === peripheral {
+            cancelling = nil
+            if !connectedBefore && problem == nil { connect() }
+            else { scheduleReconnect() }
+            return
+        }
+        guard active === peripheral else { return }
+        active = nil
+        handleConnectionLoss(error ?? LinkError.unavailable)
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -209,7 +251,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             sightings = [:]
             candidates = [:]
             active = nil
+            cancelling = nil
             resetSession()
+            connectionStatus = "Waiting for Bluetooth…"
         }
     }
 
@@ -220,15 +264,16 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard active === peripheral else { return }
+        connectionStatus = "Finding the device service…"
         peripheral.discoverServices([service])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        disconnect(peripheral, with: error ?? LinkError.unavailable)
+        connectionEnded(peripheral, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        disconnect(peripheral, with: error ?? LinkError.unavailable)
+        connectionEnded(peripheral, error: error)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -250,6 +295,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         }
         requestCharacteristic = request
         responseCharacteristic = response
+        connectionStatus = "Subscribing to device responses…"
         peripheral.setNotifyValue(true, for: response)
     }
 
@@ -264,6 +310,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     private func loadSession() async {
         let session = generation
+        connectionStatus = "Loading the device interface…"
         do {
             let description: Descriptor = try await request("device.describe", Empty?.none)
             guard generation == session else { return }
@@ -272,6 +319,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
                                              description.schemaMajor, description.schemaMinor)
             }
             if description.items.contains(where: { $0.kind == "setting" }) {
+                connectionStatus = "Reading device settings…"
                 let result: Configuration = try await request("config.get", Empty?.none)
                 guard generation == session else { return }
                 configuration = result
@@ -284,6 +332,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
                 persist()
             }
             connectedBefore = true
+            connectionStatus = "Connected"
+            connectionFailure = nil
             ready = true
             connectionTimeout?.cancel()
         } catch {
@@ -304,9 +354,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             guard generation == session else { throw LinkError.unavailable }
         }
         try Task.checkCancellation()
-        guard active != nil, requestCharacteristic != nil, sequence < UInt32.max else { throw LinkError.unavailable }
-        sequence += 1
-        let id = sequence
+        guard active != nil, requestCharacteristic != nil else { throw LinkError.unavailable }
+        let id = try requestIDs.next()
         let data = try Frame.encode(JSONEncoder().encode(Request(id: id, method: method, params: params)))
         let body = try await withCheckedThrowingContinuation { continuation in
             let timeout = Task { [weak self] in

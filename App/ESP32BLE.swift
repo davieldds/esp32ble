@@ -10,7 +10,7 @@ struct ESP32BLE: App {
         WindowGroup {
             DeviceList(bluetooth: bluetooth)
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    bluetooth.setVisible(phase == .active)
+                    bluetooth.setVisible(phase != .background)
                 }
         }
     }
@@ -62,11 +62,14 @@ private struct DeviceList: View {
                 }
             }
             .navigationTitle("Devices")
-            .navigationDestination(item: $route) { device in
+            .navigationDestination(item: Binding(
+                get: { route },
+                set: { device in
+                    if device == nil, route != nil { bluetooth.close() }
+                    route = device
+                }
+            )) { device in
                 DeviceScreen(bluetooth: bluetooth, name: device.name)
-            }
-            .onChange(of: route) { _, value in
-                if value == nil { bluetooth.close() }
             }
             .confirmationDialog("Pair in Settings", isPresented: Binding(
                 get: { pairing != nil },
@@ -124,7 +127,10 @@ private struct DeviceScreen: View {
                 Section {
                     HStack {
                         ProgressView()
-                        Text(bluetooth.generation > 0 ? "Reconnecting…" : "Connecting…")
+                        Text(bluetooth.connectionStatus)
+                    }
+                    if let failure = bluetooth.connectionFailure {
+                        Text(failure).font(.footnote).foregroundStyle(.secondary)
                     }
                     if let notice = bluetooth.notice { Text(notice).font(.subheadline) }
                 }
