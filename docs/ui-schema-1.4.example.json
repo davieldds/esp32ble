@@ -1,0 +1,47 @@
+{
+  "protocol_major": 1,
+  "protocol_minor": 1,
+  "schema_major": 1,
+  "schema_minor": 4,
+  "device_type": "message_sender",
+  "name": "Message Sender",
+  "tabs": [
+    {
+      "id": "message_tab",
+      "label": "Message",
+      "symbol": "envelope",
+      "kind": "content",
+      "groups": [
+        {
+          "id": "message_form",
+          "label": "Message",
+          "items": [
+            {
+              "id": "send_message",
+              "kind": "action",
+              "label": "Send message",
+              "symbol": "paperplane",
+              "inputs": [
+                {
+                  "id": "recipient",
+                  "label": "Recipient",
+                  "type": "text",
+                  "required": true,
+                  "max_length": 9
+                },
+                {
+                  "id": "text",
+                  "label": "Message",
+                  "type": "text",
+                  "required": true,
+                  "max_length": 67
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "revision": "coFQkEP_kM8YL5qovlmzbA"
+}

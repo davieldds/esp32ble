@@ -42,7 +42,7 @@ enum Value: Codable, Hashable {
     }
 }
 
-struct Item: Decodable, Identifiable {
+struct Item: Codable, Identifiable {
     let id: String
     let label: String
     let kind: String
@@ -122,7 +122,7 @@ struct Item: Decodable, Identifiable {
     }
 }
 
-struct ActionInput: Decodable, Identifiable {
+struct ActionInput: Codable, Identifiable {
     let id: String
     let label: String
     let type: String
@@ -146,14 +146,14 @@ struct ActionInput: Decodable, Identifiable {
     }
 }
 
-struct Subsection: Decodable, Identifiable {
+struct Subsection: Codable, Identifiable {
     let id: String
     let label: String
     let collapsible: Bool?
     let items: [Item]
 }
 
-struct DeviceGroup: Decodable, Identifiable {
+struct DeviceGroup: Codable, Identifiable {
     let id: String
     let label: String
     let items: [Item]?
@@ -162,7 +162,7 @@ struct DeviceGroup: Decodable, Identifiable {
     var allItems: [Item] { (items ?? []) + (subsections ?? []).flatMap(\.items) }
 }
 
-struct DeviceTab: Decodable, Identifiable {
+struct DeviceTab: Codable, Identifiable {
     let id: String
     let label: String
     let symbol: String?
@@ -173,7 +173,7 @@ struct DeviceTab: Decodable, Identifiable {
     var items: [Item] { (groups ?? []).flatMap(\.allItems) }
 }
 
-struct DescriptorHeader: Decodable {
+struct DescriptorHeader: Codable {
     let protocolMajor: Int
     let protocolMinor: Int
     let schemaMajor: Int
@@ -184,7 +184,34 @@ struct DescriptorHeader: Decodable {
     let tabs: [DeviceTab]?
     let nextCursor: String?
 
-    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && (2...3).contains(schemaMinor) }
+    var isSupported: Bool { protocolMajor == 1 && schemaMajor == 1 && (2...4).contains(schemaMinor) }
+}
+
+struct DescribeParameters: Encodable {
+    let ifRevision: String
+
+    enum CodingKeys: String, CodingKey { case ifRevision = "if_revision" }
+}
+
+enum DescribeResult: Decodable {
+    case full(DescriptorHeader)
+    case unchanged(revision: String)
+
+    private enum CodingKeys: String, CodingKey { case unchanged, revision }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        if try fields.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
+            self = .unchanged(revision: try fields.decode(String.self, forKey: .revision))
+        } else {
+            self = .full(try DescriptorHeader(from: decoder))
+        }
+    }
+
+    func confirmedDescriptor(_ cache: DescriptorCache.Entry?) -> Descriptor? {
+        guard case .unchanged(let revision) = self, let cache, revision == cache.revision else { return nil }
+        return cache.descriptor
+    }
 }
 
 struct DescriptorPage: Decodable {
@@ -301,6 +328,11 @@ struct UISnapshot: Decodable {
 struct UIStateParameters: Encodable {
     let eventSequence: UInt32
     let cursor: String
+
+    enum CodingKeys: String, CodingKey {
+        case eventSequence = "event_sequence"
+        case cursor
+    }
 }
 
 struct DeviceEvent: Decodable {
@@ -333,7 +365,7 @@ struct OverlayMessage: Identifiable {
     let automatic: Bool
 }
 
-struct MapDefinition: Decodable {
+struct MapDefinition: Codable {
     let refreshIntervalMs: Int
     let followMarkerId: String?
     let center: Coordinate?
@@ -346,7 +378,7 @@ struct MapDefinition: Decodable {
     }
 }
 
-struct Coordinate: Decodable, Equatable {
+struct Coordinate: Codable, Equatable {
     let latitude: Double
     let longitude: Double
 
@@ -450,7 +482,7 @@ struct DeviceFailure: Decodable, LocalizedError {
 }
 
 enum LinkError: LocalizedError {
-    case unavailable, malformed, timeout, requestIDsExhausted
+    case unavailable, malformed, timeout, setupDeadline, requestTimeout(String), requestIDsExhausted
     case incompatible(Int, Int, Int, Int)
     case unsupportedContent(String)
 
@@ -459,10 +491,12 @@ enum LinkError: LocalizedError {
         case .unavailable: "The device connection was lost."
         case .malformed: "The device sent an invalid BLE response."
         case .timeout: "The device did not finish responding."
+        case .setupDeadline: "Connection setup exceeded its overall time limit."
+        case .requestTimeout(let method): "The device did not finish responding to \(method)."
         case .requestIDsExhausted: "The app has exhausted the device protocol’s request IDs."
         case .unsupportedContent(let message): message
         case let .incompatible(protocolMajor, protocolMinor, schemaMajor, schemaMinor):
-            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schemas 1.2 and 1.3."
+            "Device reports BLE API \(protocolMajor).\(protocolMinor) and UI schema \(schemaMajor).\(schemaMinor). ESP32BLE supports BLE API 1 and UI schemas 1.2 through 1.4."
         }
     }
 }

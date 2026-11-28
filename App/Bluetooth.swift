@@ -1,6 +1,7 @@
 import CoreBluetooth
 import Foundation
 import Observation
+import OSLog
 
 struct Device: Identifiable, Codable, Hashable {
     let id: UUID
@@ -15,6 +16,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private let responseID = CBUUID(string: "cc5a0003-ee73-47b5-a375-27983ce8da84")
     private let eventID = CBUUID(string: "cc5a0004-ee73-47b5-a375-27983ce8da84")
     private let storageKey = "savedDevices"
+    private let descriptorCache = DescriptorCache()
+    private let logger = Logger(subsystem: "cz.ok2dds.esp32ble", category: "BLESetup")
     private(set) var saved: [Device] = []
     private(set) var nearby: [UUID: Device] = [:]
     private(set) var state: CBManagerState = .unknown
@@ -56,18 +59,22 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var connectionTimeout: Task<Void, Never>?
+    @ObservationIgnored private var setupDeadline: Task<Void, Never>?
     @ObservationIgnored private var setup: Task<Void, Never>?
     @ObservationIgnored private var connectedBefore = false
     @ObservationIgnored private var visible = true
 
     private struct Pending {
+        let id: UInt32
+        let method: String
+        let deadline: ContinuousClock.Instant
         let continuation: CheckedContinuation<Data, Error>
         let data: Data
         var offset = 0
         var writing = false
         var frame = Frame()
         var response: Data?
-        let timeout: Task<Void, Never>
+        var timeout: Task<Void, Never>?
     }
 
     override init() {
@@ -90,6 +97,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     func remove(_ device: Device) {
         saved.removeAll { $0.id == device.id }
+        descriptorCache.remove(for: device.id)
         persist()
     }
 
@@ -179,15 +187,29 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             return
         }
         retry?.cancel()
-        connectionStatus = connectionFailure == nil ? "Connecting…" : "Reconnecting…"
         active = p
         p.delegate = self
+        setupStage(connectionFailure == nil ? "Connecting…" : "Reconnecting…", awaitingCallback: true)
+        setupDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(120)) }
+            catch { return }
+            guard let self, self.active === p, !self.ready else { return }
+            self.disconnect(p, with: LinkError.setupDeadline)
+        }
         central.connect(p, options: nil)
+    }
+
+    private func setupStage(_ title: String, awaitingCallback: Bool = false) {
+        connectionStatus = title
+        logger.info("BLE setup: \(title, privacy: .public)")
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
+        guard awaitingCallback, let peripheral = active else { return }
         connectionTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(15)) }
             catch { return }
-            guard let self, self.active === p, !self.ready, self.problem == nil else { return }
-            self.disconnect(p, with: LinkError.timeout)
+            guard let self, self.active === peripheral, !self.ready else { return }
+            self.disconnect(peripheral, with: LinkError.timeout)
         }
     }
 
@@ -205,6 +227,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         ready = false
         generation += 1
         connectionTimeout?.cancel()
+        connectionTimeout = nil
+        setupDeadline?.cancel()
+        setupDeadline = nil
         setup?.cancel()
         setup = nil
         complete(.failure(LinkError.unavailable))
@@ -250,6 +275,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private func handleConnectionLoss(_ error: Error) {
         let stage = connectionStatus.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
         connectionFailure = "\(stage): \(error.localizedDescription)"
+        logger.error("BLE stopped at \(stage, privacy: .public): \(error.localizedDescription, privacy: .private)")
         resetSession()
         if connectedBefore {
             connectionStatus = "Reconnecting…"
@@ -295,7 +321,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard active === peripheral else { return }
-        connectionStatus = "Finding the device service…"
+        setupStage("Finding the device service…", awaitingCallback: true)
         peripheral.discoverServices([service])
     }
 
@@ -313,6 +339,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             disconnect(peripheral, with: error ?? LinkError.malformed)
             return
         }
+        setupStage("Finding device characteristics…", awaitingCallback: true)
         peripheral.discoverCharacteristics([requestID, responseID, eventID], for: match)
     }
 
@@ -327,7 +354,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         requestCharacteristic = request
         responseCharacteristic = response
         eventCharacteristic = service.characteristics?.first { $0.uuid == eventID && $0.properties.contains(.indicate) }
-        connectionStatus = "Subscribing to device responses…"
+        setupStage("Subscribing to device responses…", awaitingCallback: true)
         peripheral.setNotifyValue(true, for: response)
     }
 
@@ -345,45 +372,24 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             disconnect(peripheral, with: error ?? LinkError.unavailable)
             return
         }
+        guard setup == nil else { return }
+        setupStage("Checking the device interface…")
         setup = Task { [weak self] in await self?.loadSession() }
     }
 
     private func loadSession() async {
         let session = generation
-        connectionStatus = "Loading the device interface…"
         do {
-            let header: DescriptorHeader = try await request("device.describe", Empty?.none)
+            let description = try await loadDescriptor(session: session)
             try checkSession(session)
-            guard header.isSupported else {
-                throw LinkError.incompatible(header.protocolMajor, header.protocolMinor, header.schemaMajor, header.schemaMinor)
-            }
-            // A legacy device can still answer describe and get a clear version error.
-            guard let eventCharacteristic, let active else {
-                throw LinkError.unsupportedContent("This device is missing the UI 1.2 event characteristic.")
-            }
-            try await withCheckedThrowingContinuation { continuation in
-                eventSubscription = continuation
-                active.setNotifyValue(true, for: eventCharacteristic)
-            }
-            try checkSession(session)
-            var tabs = header.tabs ?? []
-            var page = PageCursor(header.nextCursor)
-            while let cursor = try page.next() {
-                guard let revision = header.revision, !revision.isEmpty else { throw LinkError.malformed }
-                let result: DescriptorPage = try await request("ui.describe_page", DescriptorPageParameters(revision: revision, cursor: cursor))
-                try checkSession(session)
-                guard result.revision == revision else { throw LinkError.malformed }
-                tabs += result.tabs
-                page.cursor = result.nextCursor
-            }
-            let description = try Descriptor(header: header, fragments: tabs)
             if description.items.contains(where: { $0.kind == "setting" }) {
-                connectionStatus = "Reading device settings…"
+                setupStage("Reading device settings…")
                 let result: Configuration = try await request("config.get", Empty?.none)
                 try checkSession(session)
                 configuration = result
             }
             descriptor = description
+            setupStage("Reading device control state…")
             try await synchronizeState(session: session)
             try checkSession(session)
             if var device = selected {
@@ -397,9 +403,12 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             connectionFailure = nil
             ready = true
             connectionTimeout?.cancel()
+            setupDeadline?.cancel()
+            logger.info("BLE setup complete")
             if !stateSynchronized { scheduleStateSync() }
         } catch {
             guard generation == session, let active else { return }
+            logger.error("BLE setup failed at \(self.connectionStatus, privacy: .public): \(error.localizedDescription, privacy: .private)")
             switch error {
             case LinkError.incompatible, LinkError.unsupportedContent:
                 problem = error.localizedDescription
@@ -415,6 +424,107 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         }
     }
 
+    private func loadDescriptor(session: Int) async throws -> Descriptor {
+        guard let device = selected?.id else { throw LinkError.unavailable }
+        let cached: DescriptorCache.Entry?
+        do {
+            cached = try descriptorCache.load(for: device)
+        } catch {
+            logger.info("Discarding an unreadable UI descriptor cache")
+            descriptorCache.remove(for: device)
+            cached = nil
+        }
+
+        var result = try await describe(ifRevision: cached?.revision, session: session)
+        if case .unchanged = result, result.confirmedDescriptor(cached) == nil, cached != nil {
+            logger.info("Unmatched unchanged reply; requesting the full UI descriptor")
+            result = try await describe(ifRevision: nil, session: session)
+        }
+        let confirmed = result.confirmedDescriptor(cached)
+        if confirmed == nil { _ = try fullHeader(from: result) }
+
+        // Check the descriptor version first so legacy firmware gets a compatibility error.
+        guard let eventCharacteristic, let active else {
+            throw LinkError.unsupportedContent("This device is missing the required event characteristic.")
+        }
+        setupStage("Subscribing to device events…", awaitingCallback: true)
+        try await withCheckedThrowingContinuation { continuation in
+            eventSubscription = continuation
+            active.setNotifyValue(true, for: eventCharacteristic)
+        }
+        try checkSession(session)
+        setupStage("Loading the device interface…")
+
+        if let confirmed {
+            logger.info("UI descriptor cache hit; no descriptor pages transferred")
+            return confirmed
+        }
+
+        var header = try fullHeader(from: result)
+        let description: Descriptor
+        do {
+            description = try await readDescriptor(header, session: session)
+        } catch let failure as RPCFailure where failure.error.code == "revision_expired" {
+            // A UI change can invalidate a paged snapshot while it is being read.
+            header = try fullHeader(from: await describe(ifRevision: nil, session: session))
+            description = try await readDescriptor(header, session: session)
+        }
+        do {
+            if try !descriptorCache.store(description, header: header, for: device) {
+                descriptorCache.remove(for: device)
+            }
+        } catch {
+            logger.info("Could not save the UI descriptor to the local cache")
+        }
+        return description
+    }
+
+    private func describe(ifRevision: String?, session: Int) async throws -> DescribeResult {
+        let result: DescribeResult
+        do {
+            result = try await request("device.describe", ifRevision.map { DescribeParameters(ifRevision: $0) })
+        } catch let failure as RPCFailure where ifRevision != nil &&
+            ["invalid_request", "invalid_params", "unknown_parameter"].contains(failure.error.code) {
+            // A device can downgrade to firmware that rejects the optional parameter.
+            result = try await request("device.describe", DescribeParameters?.none)
+        }
+        try checkSession(session)
+        return result
+    }
+
+    private func fullHeader(from result: DescribeResult) throws -> DescriptorHeader {
+        guard case .full(let header) = result else {
+            throw LinkError.unsupportedContent("The device did not provide a full UI descriptor when requested.")
+        }
+        guard header.isSupported else {
+            throw LinkError.incompatible(header.protocolMajor, header.protocolMinor, header.schemaMajor, header.schemaMinor)
+        }
+        return header
+    }
+
+    private func readDescriptor(_ header: DescriptorHeader, session: Int) async throws -> Descriptor {
+        var tabs = header.tabs ?? []
+        var page = PageCursor(header.nextCursor)
+        var pageCount = 1
+        while let cursor = try page.next() {
+            guard let revision = header.revision, !revision.isEmpty else {
+                throw LinkError.unsupportedContent("The paged UI descriptor has no revision.")
+            }
+            setupStage("Loading device interface page \(pageCount + 1)…")
+            let result: DescriptorPage = try await request("ui.describe_page", DescriptorPageParameters(revision: revision, cursor: cursor))
+            try checkSession(session)
+            guard result.revision == revision else {
+                throw LinkError.unsupportedContent("The UI descriptor changed during transfer.")
+            }
+            tabs += result.tabs
+            page.cursor = result.nextCursor
+            pageCount += 1
+        }
+        let description = try Descriptor(header: header, fragments: tabs)
+        logger.info("Received UI descriptor in \(pageCount, privacy: .public) page(s)")
+        return description
+    }
+
     func request<P: Encodable, R: Decodable>(_ method: String, _ params: P?,
                                              success: String? = nil, check: (() -> Bool)? = nil) async throws -> R {
         let session = generation
@@ -428,14 +538,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         let id = try requestIDs.next()
         let data = try Frame.encode(JSONEncoder().encode(Request(id: id, method: method, params: params)))
         let body = try await withCheckedThrowingContinuation { continuation in
-            let timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(12)) }
-                catch { return }
-                guard let self, let active = self.active else { return }
-                self.complete(.failure(LinkError.timeout))
-                self.disconnect(active, with: LinkError.timeout)
-            }
-            pending = Pending(continuation: continuation, data: data, timeout: timeout)
+            pending = Pending(id: id, method: method, deadline: ContinuousClock.now.advanced(by: .seconds(45)),
+                              continuation: continuation, data: data)
+            watchRequestProgress()
             writeNext()
         }
         try checkSession(session, cancel: false)
@@ -446,6 +551,21 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         if let message = reply.message { enqueue(message, fallback: .info) }
         else if let success { enqueue(success, severity: .success, automatic: true) }
         return result
+    }
+
+    private func watchRequestProgress() {
+        guard let id = pending?.id, let method = pending?.method, let deadline = pending?.deadline else { return }
+        pending?.timeout?.cancel()
+        let expires = min(deadline, ContinuousClock.now.advanced(by: .seconds(12)))
+        pending?.timeout = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: expires) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.pending?.id == id,
+                  let active = self.active else { return }
+            let error = LinkError.requestTimeout(method)
+            self.complete(.failure(error))
+            self.disconnect(active, with: error)
+        }
     }
 
     private func writeNext() {
@@ -466,6 +586,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         guard active === peripheral, characteristic === requestCharacteristic, pending != nil else { return }
         if let error { disconnect(peripheral, with: error); return }
         pending?.writing = false
+        watchRequestProgress()
         writeNext()
     }
 
@@ -478,7 +599,8 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         guard characteristic === responseCharacteristic, pending != nil else { return }
         do {
             if let error { throw error }
-            guard let bytes = characteristic.value else { throw LinkError.malformed }
+            guard let bytes = characteristic.value, !bytes.isEmpty else { throw LinkError.malformed }
+            watchRequestProgress()
             if let response = try pending?.frame.append(bytes) {
                 pending?.response = response
                 if pending?.writing == false { writeNext() }
@@ -491,7 +613,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     private func complete(_ result: Result<Data, Error>) {
         guard let operation = pending else { return }
         pending = nil
-        operation.timeout.cancel()
+        operation.timeout?.cancel()
         operation.continuation.resume(with: result)
     }
 

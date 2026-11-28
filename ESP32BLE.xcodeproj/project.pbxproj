@@ -54,7 +54,7 @@
         };
         A00000000000000000000007 = {
             isa = PBXGroup;
-            children = (A0000000000000000000000B, A0000000000000000000000C, A0000000000000000000000D, A00000000000000000000013, A00000000000000000000015, A00000000000000000000016);
+            children = (A0000000000000000000000B, A0000000000000000000000C, A0000000000000000000000D, A00000000000000000000013, A00000000000000000000015, A00000000000000000000016, A00000000000000000000019);
             path = App;
             sourceTree = "<group>";
         };
@@ -68,7 +68,7 @@
         A0000000000000000000000A = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (A0000000000000000000000F, A00000000000000000000010, A00000000000000000000011, A00000000000000000000017, A00000000000000000000018);
+            files = (A0000000000000000000000F, A00000000000000000000010, A00000000000000000000011, A00000000000000000000017, A00000000000000000000018, A0000000000000000000001A);
             runOnlyForDeploymentPostprocessing = 0;
         };
         A0000000000000000000000B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESP32BLE.swift; sourceTree = "<group>"; };
@@ -79,12 +79,12 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGNING_ALLOWED = NO;
-                CURRENT_PROJECT_VERSION = 8;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = ESP32BLE;
                 INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to and control your ESP32 devices.";
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-                MARKETING_VERSION = 1.3;
+                MARKETING_VERSION = 1.4;
                 PRODUCT_BUNDLE_IDENTIFIER = cz.ok2dds.esp32ble;
                 PRODUCT_NAME = ESP32BLE;
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -107,6 +107,8 @@
         A00000000000000000000016 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryChart.swift; sourceTree = "<group>"; };
         A00000000000000000000017 = { isa = PBXBuildFile; fileRef = A00000000000000000000015; };
         A00000000000000000000018 = { isa = PBXBuildFile; fileRef = A00000000000000000000016; };
+        A00000000000000000000019 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DescriptorCache.swift; sourceTree = "<group>"; };
+        A0000000000000000000001A = { isa = PBXBuildFile; fileRef = A00000000000000000000019; };
     };
     rootObject = A00000000000000000000001;
 }

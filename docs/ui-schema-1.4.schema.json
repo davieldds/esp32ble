@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ESP32BLE UI schema 1.4 describe results",
+  "description": "Validates a full device.describe result, a conditional unchanged result, or a ui.describe_page result.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/descriptor"
+    },
+    {
+      "$ref": "#/$defs/unchanged"
+    },
+    {
+      "$ref": "#/$defs/page"
+    }
+  ],
+  "$defs": {
+    "descriptor": {
+      "type": "object",
+      "properties": {
+        "protocol_major": {
+          "const": 1
+        },
+        "protocol_minor": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "schema_major": {
+          "const": 1
+        },
+        "schema_minor": {
+          "const": 4
+        },
+        "device_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw]$"
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "ui-schema-1.3.schema.json#/$defs/tab"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "protocol_major",
+        "protocol_minor",
+        "schema_major",
+        "schema_minor",
+        "device_type",
+        "name",
+        "revision"
+      ],
+      "not": {
+        "required": [
+          "unchanged"
+        ]
+      },
+      "anyOf": [
+        {
+          "required": [
+            "tabs"
+          ]
+        },
+        {
+          "properties": {
+            "next_cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "next_cursor"
+          ]
+        }
+      ]
+    },
+    "unchanged": {
+      "type": "object",
+      "properties": {
+        "unchanged": {
+          "const": true
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw]$"
+        }
+      },
+      "required": [
+        "unchanged",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "page": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw]$"
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "ui-schema-1.3.schema.json#/$defs/tab"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "revision",
+        "tabs"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
