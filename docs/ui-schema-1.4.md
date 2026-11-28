@@ -86,3 +86,31 @@ On a download failure the app sends this RPC and expects an empty result. Discar
 ```
 
 Codes are `invalid_url` for a malformed or disallowed source URL, `http` for an unsuccessful HTTP response, `size` for an empty or oversized body, and `network` for a transport failure, including timeout. If the link drops or a chunk RPC fails, firmware should rely on disconnect cleanup or its transfer timeout. There is no automatic replay across reconnects.
+
+## Optional one-shot phone location
+
+A connected device can request one iPhone location fix for GPS startup aiding. This request is independent of the HTTPS download, uses no URL, and can be used on its own. Emit it only when the receiver needs startup assistance.
+
+```json
+{"v":1,"sequence":43,"type":"agps_location_request"}
+```
+
+Allocate the sequence from the existing event stream. Send the event once the device screen is ready and ESP32BLE is active. The app uses iOS When In Use location permission and asks for it when needed. It requests a single fix with about 100 m desired accuracy, accepts a valid fix timestamped within 15 seconds of receipt, and allows one acquisition per 60 seconds across devices. The acquisition times out after 25 seconds, including any permission prompt. Leaving the device session or backgrounding the app cancels the acquisition. There is no location subscription.
+
+On success, the app sends this RPC. Match `sequence` to the outstanding location request and acknowledge with `result: {}`.
+
+```json
+{"v":1,"id":58,"method":"agps.location","params":{"sequence":43,"latitude":48.20,"longitude":16.37,"horizontal_accuracy_m":85.0,"timestamp_ms":1795874400000}}
+{"v":1,"id":58,"result":{}}
+```
+
+Coordinates are WGS 84 decimal degrees. Accuracy is the estimated horizontal uncertainty in meters and can be coarse, including when the user grants approximate location. The timestamp is the location sample time in Unix epoch milliseconds, UTC. Check age and accuracy before using it as an approximate receiver position for `UBX-AID-INI`. The sample timestamp is for freshness and is distinct from the current GPS time and time uncertainty needed for receiver time aiding. Tracker position reports should continue to use the tracker's own receiver.
+
+On failure, the app sends `agps.location_error` and expects the same empty result. Handle `inactive`, `rate_limited`, `timeout`, `permission_denied`, and `unavailable`.
+
+```json
+{"v":1,"id":58,"method":"agps.location_error","params":{"sequence":43,"code":"permission_denied"}}
+{"v":1,"id":58,"result":{}}
+```
+
+Keep the pending location sequence separate from any ephemeris download. Expire it after 60 seconds or on disconnect and continue ordinary GPS acquisition if the request fails or receives no reply. Enable the trigger after installing an app build that supports this event. Older app builds can disconnect when they receive it.

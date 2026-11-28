@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CoreLocation
 import Foundation
 import Observation
 import OSLog
@@ -24,7 +25,8 @@ private final class AGPSRedirects: NSObject, URLSessionTaskDelegate {
 
 @MainActor
 @Observable
-final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate,
+                       @preconcurrency CLLocationManagerDelegate {
     private let service = CBUUID(string: "cc5a0001-ee73-47b5-a375-27983ce8da84")
     private let requestID = CBUUID(string: "cc5a0002-ee73-47b5-a375-27983ce8da84")
     private let responseID = CBUUID(string: "cc5a0003-ee73-47b5-a375-27983ce8da84")
@@ -68,6 +70,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
     @ObservationIgnored private var bufferedEvents: [DeviceEvent] = []
     @ObservationIgnored private var stateSync: Task<Void, Never>?
     @ObservationIgnored private var agpsTransfer: Task<Void, Never>?
+    @ObservationIgnored private var locationManager: CLLocationManager?
+    @ObservationIgnored private var locationSequence: UInt32?
+    @ObservationIgnored private var locationTimeout: Task<Void, Never>?
+    @ObservationIgnored private var nextLocationRequest: ContinuousClock.Instant?
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var requestIDs = RequestIDs()
     @ObservationIgnored private var pending: Pending?
@@ -143,6 +149,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         self.visible = visible
         self.foreground = foreground
         if !foreground { messages = [] }
+        if !visible { clearAGPSLocation() }
         if visible {
             scan()
             if active == nil && problem == nil { connect() }
@@ -260,6 +267,7 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         stateSync = nil
         agpsTransfer?.cancel()
         agpsTransfer = nil
+        clearAGPSLocation()
         lastEvent = nil
         bufferedEvents = []
         elementStates = [:]
@@ -675,6 +683,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         if event.type == "agps_request", ready, descriptor?.schemaMinor == 4, let url = event.url {
             startAGPSDownload(url, sequence: event.sequence)
         }
+        if event.type == "agps_location_request", ready, descriptor?.schemaMinor == 4 {
+            startAGPSLocation(sequence: event.sequence)
+        }
         if stateSynchronized, let lastEvent, event.sequence > lastEvent,
            event.sequence - lastEvent == 1 {
             apply(event)
@@ -688,6 +699,92 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
         bufferedEvents.append(event)
         stateSynchronized = false
         if ready { scheduleStateSync() }
+    }
+
+    private func startAGPSLocation(sequence: UInt32) {
+        guard foreground else {
+            sendAGPSLocation(method: "agps.location_error",
+                             params: AGPSFailure(sequence: sequence, code: "inactive"))
+            return
+        }
+        let now = ContinuousClock.now
+        guard locationSequence == nil, nextLocationRequest.map({ $0 <= now }) != false else {
+            sendAGPSLocation(method: "agps.location_error",
+                             params: AGPSFailure(sequence: sequence, code: "rate_limited"))
+            return
+        }
+        nextLocationRequest = now.advanced(by: .seconds(60))
+        let manager = CLLocationManager()
+        locationManager = manager
+        locationSequence = sequence
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.delegate = self
+        locationTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            self?.failAGPSLocation("timeout")
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager === locationManager else { return }
+        switch manager.authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse:
+            manager.requestLocation()
+        case .notDetermined:
+            manager.requestWhenInUseAuthorization()
+        default:
+            failAGPSLocation("permission_denied")
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard manager === locationManager, let sequence = locationSequence else { return }
+        let now = Date()
+        guard let fix = locations.reversed().first(where: {
+            CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy.isFinite &&
+                $0.horizontalAccuracy >= 0 && abs($0.timestamp.timeIntervalSince(now)) <= 15
+        }) else {
+            failAGPSLocation("unavailable")
+            return
+        }
+        clearAGPSLocation()
+        sendAGPSLocation(method: "agps.location", params: AGPSLocation(
+            sequence: sequence, latitude: fix.coordinate.latitude, longitude: fix.coordinate.longitude,
+            horizontalAccuracyM: fix.horizontalAccuracy,
+            timestampMs: Int64((fix.timestamp.timeIntervalSince1970 * 1000).rounded())
+        ))
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        guard manager === locationManager else { return }
+        failAGPSLocation((error as? CLError)?.code == .denied ? "permission_denied" : "unavailable")
+    }
+
+    private func failAGPSLocation(_ code: String) {
+        guard let sequence = locationSequence else { return }
+        clearAGPSLocation()
+        sendAGPSLocation(method: "agps.location_error", params: AGPSFailure(sequence: sequence, code: code))
+    }
+
+    private func clearAGPSLocation() {
+        locationTimeout?.cancel()
+        locationTimeout = nil
+        locationManager?.delegate = nil
+        locationManager?.stopUpdatingLocation()
+        locationManager = nil
+        locationSequence = nil
+    }
+
+    private func sendAGPSLocation<P: Encodable>(method: String, params: P) {
+        let session = generation
+        Task { [weak self] in
+            guard let self, self.generation == session, self.visible else { return }
+            do {
+                let _: Empty = try await self.request(method, params, check: { self.visible })
+            } catch {
+                self.logger.debug("Could not deliver A-GPS location response")
+            }
+        }
     }
 
     private func startAGPSDownload(_ url: String, sequence: UInt32) {

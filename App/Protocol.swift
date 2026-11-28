@@ -351,6 +351,7 @@ struct DeviceEvent: Decodable {
         case "message": return message != nil
         case "ui_state": return states != nil
         case "agps_request": return url != nil
+        case "agps_location_request": return true
         default: return false
         }
     }
@@ -366,6 +367,20 @@ struct AGPSChunk: Encodable {
 struct AGPSFailure: Encodable {
     let sequence: UInt32
     let code: String
+}
+
+struct AGPSLocation: Encodable {
+    let sequence: UInt32
+    let latitude: Double
+    let longitude: Double
+    let horizontalAccuracyM: Double
+    let timestampMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case sequence, latitude, longitude
+        case horizontalAccuracyM = "horizontal_accuracy_m"
+        case timestampMs = "timestamp_ms"
+    }
 }
 
 struct DeviceMessage: Decodable {
