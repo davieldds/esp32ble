@@ -97,39 +97,43 @@ private struct DeviceScreen: View {
     let name: String
     @State private var selection = ""
 
-    var body: some View {
-        ZStack {
-            deviceContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let message = bluetooth.messages.first {
-                MessageOverlay(message: message) { bluetooth.dismissMessage(message.id) }
-                    .id(message.id)
-                    .padding(.horizontal, 20)
-                    .zIndex(1)
+    @ViewBuilder var body: some View {
+        let message = bluetooth.messages.first
+        deviceContent
+            .navigationTitle(bluetooth.descriptor?.name ?? name)
+            .toolbar {
+                if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
+                    Button("Save") { Task { await bluetooth.save() } }
+                        .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
+                        .accessibilityHint("Saves pending settings from all tabs")
+                }
             }
-        }
-        .navigationTitle(bluetooth.descriptor?.name ?? name)
-        .toolbar {
-            if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
-                Button("Save") { Task { await bluetooth.save() } }
-                    .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
-                    .accessibilityHint("Saves pending settings from all tabs")
+            // Keep the announcement and timer with the device screen across tab switches.
+            .task(id: message?.id) {
+                guard let message else { return }
+                AccessibilityNotification.Announcement(
+                    "\(message.severity.rawValue.capitalized): \(message.text)"
+                ).post()
+                guard message.automatic else { return }
+                do { try await Task.sleep(for: .seconds(4)) }
+                catch { return }
+                bluetooth.dismissMessage(message.id)
             }
-        }
     }
 
-    private var deviceContent: some View {
-        Group {
-            if let problem = bluetooth.problem {
+    @ViewBuilder private var deviceContent: some View {
+        if let problem = bluetooth.problem {
+            pageWithMessage {
                 ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
                                        description: Text(problem))
-            } else if let descriptor = bluetooth.descriptor, let first = descriptor.tabs.first {
-                let selected = descriptor.tabs.contains { $0.id == selection } ? selection : first.id
-                TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
-                    ForEach(descriptor.tabs) { tab in
-                        Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),
-                            value: tab.id) {
+            }
+        } else if let descriptor = bluetooth.descriptor, let first = descriptor.tabs.first {
+            let selected = descriptor.tabs.contains { $0.id == selection } ? selection : first.id
+            TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
+                ForEach(descriptor.tabs) { tab in
+                    Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),
+                        value: tab.id) {
+                        pageWithMessage(active: selected == tab.id) {
                             if let map = tab.map {
                                 DeviceMap(bluetooth: bluetooth, tab: tab, definition: map, selected: selected == tab.id)
                             } else {
@@ -139,7 +143,9 @@ private struct DeviceScreen: View {
                         }
                     }
                 }
-            } else {
+            }
+        } else {
+            pageWithMessage {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(bluetooth.connectionStatus)
@@ -153,9 +159,41 @@ private struct DeviceScreen: View {
         }
     }
 
+    private func pageWithMessage<Content: View>(active: Bool = true,
+                                               @ViewBuilder content: () -> Content) -> some View {
+        let message = active ? bluetooth.messages.first : nil
+        return DeviceMessageLayer(message: message, dismiss: { bluetooth.dismissMessage($0) },
+                                  content: content())
+    }
+
     private var validDraft: Bool {
         guard let items = bluetooth.descriptor?.items else { return false }
         return !items.contains { fieldError($0, bluetooth: bluetooth) != nil }
+    }
+}
+
+private struct DeviceMessageLayer<Content: View>: View {
+    let message: OverlayMessage?
+    let dismiss: (UUID) -> Void
+    let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            ZStack {
+                if let message {
+                    MessageOverlay(message: message) { dismiss(message.id) }
+                        .id(message.id)
+                        .transition(reduceMotion ? .opacity : .offset(y: 12).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+            .animation(.easeInOut(duration: reduceMotion ? 0.15 : 0.25), value: message?.id)
+            .zIndex(1)
+        }
     }
 }
 
@@ -210,13 +248,6 @@ private struct MessageOverlay: View {
             Color.clear
                 .glassEffect(.regular, in: .rect(cornerRadius: 22))
                 .allowsHitTesting(false)
-        }
-        .task(id: message.id) {
-            AccessibilityNotification.Announcement("\(style.label): \(message.text)").post()
-            guard message.automatic else { return }
-            do { try await Task.sleep(for: .seconds(4)) }
-            catch { return }
-            dismiss()
         }
     }
 }
