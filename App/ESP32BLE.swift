@@ -63,6 +63,14 @@ private struct DeviceList: View {
                         }
                     }
                 }
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                   let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                    Text("ESP32BLE \(version) (build \(build))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
+                }
             }
             .navigationTitle("Devices")
             .navigationDestination(item: Binding(
@@ -96,6 +104,7 @@ private struct DeviceScreen: View {
     let bluetooth: Bluetooth
     let name: String
     @State private var selection = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder var body: some View {
         let message = bluetooth.messages.first
@@ -123,47 +132,62 @@ private struct DeviceScreen: View {
 
     @ViewBuilder private var deviceContent: some View {
         if let problem = bluetooth.problem {
-            pageWithMessage {
-                ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
-                                       description: Text(problem))
-            }
+            ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
+                                   description: Text(problem))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) { messageLayer(glass: true).padding(16) }
         } else if let descriptor = bluetooth.descriptor, let first = descriptor.tabs.first {
             let selected = descriptor.tabs.contains { $0.id == selection } ? selection : first.id
-            TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
+            let tabs = TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
                 ForEach(descriptor.tabs) { tab in
                     Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),
                         value: tab.id) {
-                        pageWithMessage(active: selected == tab.id) {
-                            if let map = tab.map {
-                                DeviceMap(bluetooth: bluetooth, tab: tab, definition: map, selected: selected == tab.id)
-                            } else {
-                                ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
-                                           omissions: descriptor.omissions)
-                            }
+                        if let map = tab.map {
+                            DeviceMap(bluetooth: bluetooth, tab: tab, definition: map, selected: selected == tab.id)
+                        } else {
+                            ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
+                                       omissions: descriptor.omissions)
                         }
                     }
                 }
             }
-        } else {
-            pageWithMessage {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text(bluetooth.connectionStatus)
-                    if let failure = bluetooth.connectionFailure {
-                        Text(failure).font(.footnote).foregroundStyle(.secondary)
-                    }
+
+            #if os(iOS)
+            tabs
+                .tabBarMinimizeBehavior(.never)
+                .tabViewBottomAccessory(isEnabled: bluetooth.messages.first != nil) {
+                    messageLayer(glass: false)
                 }
-                .multilineTextAlignment(.center)
-                .padding()
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
+                           value: bluetooth.messages.first != nil)
+            #else
+            tabs.overlay(alignment: .bottom) { messageLayer(glass: true).padding(16) }
+            #endif
+        } else {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(bluetooth.connectionStatus)
+                if let failure = bluetooth.connectionFailure {
+                    Text(failure).font(.footnote).foregroundStyle(.secondary)
+                }
             }
+            .multilineTextAlignment(.center)
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottom) { messageLayer(glass: true).padding(16) }
         }
     }
 
-    private func pageWithMessage<Content: View>(active: Bool = true,
-                                               @ViewBuilder content: () -> Content) -> some View {
-        let message = active ? bluetooth.messages.first : nil
-        return DeviceMessageLayer(message: message, dismiss: { bluetooth.dismissMessage($0) },
-                                  content: content())
+    private func messageLayer(glass: Bool) -> some View {
+        let message = bluetooth.messages.first
+        return ZStack {
+            if let message {
+                MessageOverlay(message: message, glass: glass) { bluetooth.dismissMessage(message.id) }
+                    .id(message.id)
+                    .transition(reduceMotion ? .opacity : .offset(y: 12).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: reduceMotion ? 0.15 : 0.25), value: message?.id)
     }
 
     private var validDraft: Bool {
@@ -172,33 +196,9 @@ private struct DeviceScreen: View {
     }
 }
 
-private struct DeviceMessageLayer<Content: View>: View {
-    let message: OverlayMessage?
-    let dismiss: (UUID) -> Void
-    let content: Content
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            content.frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            ZStack {
-                if let message {
-                    MessageOverlay(message: message) { dismiss(message.id) }
-                        .id(message.id)
-                        .transition(reduceMotion ? .opacity : .offset(y: 12).combined(with: .opacity))
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 12)
-            .animation(.easeInOut(duration: reduceMotion ? 0.15 : 0.25), value: message?.id)
-            .zIndex(1)
-        }
-    }
-}
-
 private struct MessageOverlay: View {
     let message: OverlayMessage
+    let glass: Bool
     let dismiss: () -> Void
 
     private var style: (symbol: String, label: String, color: Color) {
@@ -242,12 +242,14 @@ private struct MessageOverlay: View {
         .padding(.leading, 16)
         .padding(.trailing, message.automatic ? 16 : 4)
         .padding(.vertical, message.automatic ? 12 : 4)
-        .frame(maxWidth: 310)
+        .frame(maxWidth: glass ? 310 : .infinity)
         .fixedSize(horizontal: false, vertical: true)
         .background {
-            Color.clear
-                .glassEffect(.regular, in: .rect(cornerRadius: 22))
-                .allowsHitTesting(false)
+            if glass {
+                Color.clear
+                    .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                    .allowsHitTesting(false)
+            }
         }
     }
 }
