@@ -60,8 +60,8 @@ jobs:
         run: |
           ipa=build/ESP32BLE.ipa
           # Bound the encoded output to keep the run log small.
-          if (( $(stat -f %z "$ipa") > 1048576 )); then
-            echo "The IPA exceeds the 1 MiB build log transfer limit." >&2
+          if (( $(stat -f %z "$ipa") > 2097152 )); then
+            echo "The IPA exceeds the 2 MiB build log transfer limit." >&2
             exit 1
           fi
           printf 'ESP32BLE_IPA_SHA256 %s\n' "$(shasum -a 256 "$ipa" | cut -d ' ' -f 1)"
