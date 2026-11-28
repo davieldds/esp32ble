@@ -640,7 +640,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
 
     func enqueue(_ text: String, severity: OverlayMessage.Severity, automatic: Bool) {
         guard foreground, selected != nil, !text.isEmpty else { return }
-        if messages.count == 64 { return }
+        if let last = messages.last,
+           last.text == text, last.severity == severity, last.automatic == automatic { return }
+        guard messages.count < 64 else { return }
         messages.append(OverlayMessage(text: text, severity: severity, automatic: automatic))
     }
 

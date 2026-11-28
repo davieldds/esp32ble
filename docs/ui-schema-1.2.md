@@ -81,7 +81,7 @@ Immediately send a complete event frame on the event characteristic when state c
 {"v":1,"sequence":8,"type":"message","message":{"text":"Battery below 20%.","severity":"warning","dismiss":"manual"}}
 ```
 
-State events replace both flags for each listed ID. The app ignores duplicate or older sequence numbers, and fetches a new snapshot when it detects a gap. Do not rely on replaying old overlay notices. For events that matter after reconnect, also represent the condition as status. The app queues up to 64 overlays in arrival order and discards excess notices. A dismissal only affects the local UI.
+State events replace both flags for each listed ID. The app ignores duplicate or older sequence numbers, and fetches a new snapshot when it detects a gap. Do not rely on replaying old overlay notices. For events that matter after reconnect, also represent the condition as status. The app queues up to 64 overlays in arrival order, merges consecutive duplicates while they are still queued or visible, and discards excess notices. A dismissal only affects the local UI.
 
 Message `text` is required. `severity` may be `success`, `info`, `warning`, or `error`. `dismiss` may be `automatic` or `manual`. Automatic overlays remain visible for an app-defined duration. Supply both optional fields when presentation matters. The app renders messages in a centered overlay and keeps tabs and controls usable.
 

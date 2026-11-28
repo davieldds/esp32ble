@@ -98,6 +98,28 @@ private struct DeviceScreen: View {
     @State private var selection = ""
 
     var body: some View {
+        ZStack {
+            deviceContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let message = bluetooth.messages.first {
+                MessageOverlay(message: message) { bluetooth.dismissMessage(message.id) }
+                    .id(message.id)
+                    .padding(.horizontal, 20)
+                    .zIndex(1)
+            }
+        }
+        .navigationTitle(bluetooth.descriptor?.name ?? name)
+        .toolbar {
+            if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
+                Button("Save") { Task { await bluetooth.save() } }
+                    .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
+                    .accessibilityHint("Saves pending settings from all tabs")
+            }
+        }
+    }
+
+    private var deviceContent: some View {
         Group {
             if let problem = bluetooth.problem {
                 ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
@@ -129,21 +151,6 @@ private struct DeviceScreen: View {
                 .padding()
             }
         }
-        .navigationTitle(bluetooth.descriptor?.name ?? name)
-        .toolbar {
-            if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
-                Button("Save") { Task { await bluetooth.save() } }
-                    .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
-                    .accessibilityHint("Saves pending settings from all tabs")
-            }
-        }
-        .overlay {
-            if let message = bluetooth.messages.first {
-                MessageOverlay(message: message) { bluetooth.dismissMessage(message.id) }
-                    .id(message.id)
-                    .padding(20)
-            }
-        }
     }
 
     private var validDraft: Bool {
@@ -166,31 +173,44 @@ private struct MessageOverlay: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Label {
-                Text(message.text).fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: style.symbol).foregroundStyle(style.color)
+        HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: style.symbol)
+                    .font(.body)
+                    .foregroundStyle(style.color)
+                    .accessibilityHidden(true)
+                Text(message.text)
+                    .font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(style.label): \(message.text)")
             .allowsHitTesting(false)
+
             if !message.automatic {
-                Button("Dismiss", systemImage: "xmark") { dismiss() }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("Dismiss message")
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(.primary.opacity(0.07), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss message")
             }
         }
-        .font(.callout)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 420)
+        .padding(.leading, 16)
+        .padding(.trailing, message.automatic ? 16 : 4)
+        .padding(.vertical, message.automatic ? 12 : 4)
+        .frame(maxWidth: 310)
+        .fixedSize(horizontal: false, vertical: true)
         .background {
-            RoundedRectangle(cornerRadius: 18).fill(.regularMaterial).allowsHitTesting(false)
+            Color.clear
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-        .allowsHitTesting(!message.automatic)
         .task(id: message.id) {
             AccessibilityNotification.Announcement("\(style.label): \(message.text)").post()
             guard message.automatic else { return }
