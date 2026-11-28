@@ -97,10 +97,19 @@ private struct DeviceScreen: View {
     let name: String
     @State private var selection = ""
 
+    private var selectedTab: DeviceTab? {
+        guard let tabs = bluetooth.descriptor?.tabs else { return nil }
+        return tabs.first { $0.id == selection } ?? tabs.first
+    }
+
     @ViewBuilder var body: some View {
         let message = bluetooth.messages.first
+        let isMap = selectedTab?.map != nil
         deviceContent
-            .navigationTitle(bluetooth.descriptor?.name ?? name)
+            .navigationTitle(isMap ? "" : (bluetooth.descriptor?.name ?? name))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(isMap ? .inline : .large)
+            #endif
             .toolbar {
                 if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
                     Button("Save") { Task { await bluetooth.save() } }
@@ -127,8 +136,7 @@ private struct DeviceScreen: View {
                 ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
                                        description: Text(problem))
             }
-        } else if let descriptor = bluetooth.descriptor, let first = descriptor.tabs.first {
-            let selected = descriptor.tabs.contains { $0.id == selection } ? selection : first.id
+        } else if let descriptor = bluetooth.descriptor, let selected = selectedTab?.id {
             TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
                 ForEach(descriptor.tabs) { tab in
                     Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),

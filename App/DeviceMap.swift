@@ -1,3 +1,4 @@
+import CoreLocation
 import MapKit
 import SwiftUI
 
@@ -7,6 +8,8 @@ struct DeviceMap: View {
     let definition: MapDefinition
     let selected: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @Namespace private var mapScope
+    @State private var locationManager = CLLocationManager()
     @State private var data = MapData()
     @State private var camera: MapCameraPosition = .automatic
     @State private var cameraInitialized = false
@@ -23,7 +26,8 @@ struct DeviceMap: View {
 
     var body: some View {
         MapReader { proxy in
-            Map(position: $camera) {
+            Map(position: $camera, scope: mapScope) {
+                if selected { UserAnnotation() }
                 ForEach(data.drawingOrder.filter { $0.kind != "marker" }) { object in
                     shape(object)
                 }
@@ -47,7 +51,12 @@ struct DeviceMap: View {
             }
             .simultaneousGesture(SpatialTapGesture().onEnded { select(at: $0.location, proxy: proxy) })
         }
-        .onChange(of: camera.positionedByUser) { _, byUser in if byUser { following = false } }
+        .onChange(of: camera) { _, position in
+            if position.positionedByUser || position.followsUserLocation {
+                following = false
+                cameraInitialized = true
+            }
+        }
         .onChange(of: currentMarker?.coordinate) { _, _ in
             if following { followMarker() }
         }
@@ -60,14 +69,18 @@ struct DeviceMap: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if currentMarker != nil {
-                Button(following ? "Stop Following" : "Follow", systemImage: following ? "location.fill" : "location") {
-                    following.toggle()
-                    if following { followMarker() }
+            VStack(alignment: .trailing, spacing: 8) {
+                MapUserLocationButton(scope: mapScope)
+                    .accessibilityLabel("Center on My Location")
+                if currentMarker != nil {
+                    Button(following ? "Stop Following" : "Follow", systemImage: following ? "location.fill" : "location") {
+                        following.toggle()
+                        if following { followMarker() }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
-                .padding()
             }
+            .padding()
         }
         .safeAreaInset(edge: .bottom) {
             if let detail {
@@ -87,6 +100,9 @@ struct DeviceMap: View {
         }
         .task(id: active) {
             guard active else { return }
+            if locationManager.authorizationStatus == .notDetermined {
+                locationManager.requestWhenInUseAuthorization()
+            }
             await loadMap()
         }
     }
