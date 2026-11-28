@@ -96,6 +96,7 @@ private struct DeviceScreen: View {
     let bluetooth: Bluetooth
     let name: String
     @State private var selection = ""
+    @State private var recenterRequest = 0
 
     private var selectedTab: DeviceTab? {
         guard let tabs = bluetooth.descriptor?.tabs else { return nil }
@@ -110,13 +111,7 @@ private struct DeviceScreen: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(isMap ? .inline : .large)
             #endif
-            .toolbar {
-                if !bluetooth.edits.isEmpty && bluetooth.descriptor != nil {
-                    Button("Save") { Task { await bluetooth.save() } }
-                        .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
-                        .accessibilityHint("Saves pending settings from all tabs")
-                }
-            }
+            .toolbar { deviceToolbar(isMap: isMap) }
             // Keep the announcement and timer with the device screen across tab switches.
             .task(id: message?.id) {
                 guard let message else { return }
@@ -128,6 +123,36 @@ private struct DeviceScreen: View {
                 catch { return }
                 bluetooth.dismissMessage(message.id)
             }
+    }
+
+    @ToolbarContentBuilder
+    private func deviceToolbar(isMap: Bool) -> some ToolbarContent {
+        let hasEdits = !bluetooth.edits.isEmpty && bluetooth.descriptor != nil
+        if hasEdits {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Save") { Task { await bluetooth.save() } }
+                    .disabled(bluetooth.busy || !bluetooth.ready || !bluetooth.stateSynchronized || !validDraft)
+                    .accessibilityHint("Saves pending settings from all tabs")
+            }
+        }
+        if isMap {
+            #if os(iOS)
+            if hasEdits { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
+            ToolbarItem(placement: .topBarTrailing) { recenterButton }
+            #else
+            ToolbarItem(placement: .primaryAction) { recenterButton }
+            #endif
+        }
+    }
+
+    private var recenterButton: some View {
+        Button {
+            recenterRequest += 1
+        } label: {
+            Image(systemName: "location")
+                .foregroundStyle(.primary)
+        }
+        .accessibilityLabel("Center on My Location")
     }
 
     @ViewBuilder private var deviceContent: some View {
@@ -143,7 +168,8 @@ private struct DeviceScreen: View {
                         value: tab.id) {
                         pageWithMessage(active: selected == tab.id) {
                             if let map = tab.map {
-                                DeviceMap(bluetooth: bluetooth, tab: tab, definition: map, selected: selected == tab.id)
+                                DeviceMap(bluetooth: bluetooth, tab: tab, definition: map,
+                                          selected: selected == tab.id, recenterRequest: recenterRequest)
                             } else {
                                 ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
                                            omissions: descriptor.omissions)

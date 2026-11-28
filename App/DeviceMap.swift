@@ -7,13 +7,14 @@ struct DeviceMap: View {
     let tab: DeviceTab
     let definition: MapDefinition
     let selected: Bool
+    let recenterRequest: Int
     @Environment(\.scenePhase) private var scenePhase
-    @State private var locationManager = CLLocationManager()
+    @State private var location = MapLocation()
+    @State private var visibleCamera: MapCamera?
     @State private var data = MapData()
     @State private var camera: MapCameraPosition = .rect(.world)
     @State private var cameraInitialized = false
     @State private var triedLocationFallback = false
-    @State private var showLocationSettings = false
     @State private var following = false
     @State private var detailID: String?
     @State private var failure: String?
@@ -50,6 +51,7 @@ struct DeviceMap: View {
                     }
                 }
             }
+            .onMapCameraChange { visibleCamera = $0.camera }
             .simultaneousGesture(SpatialTapGesture().onEnded { select(at: $0.location, proxy: proxy) })
         }
         .onChange(of: camera.positionedByUser) { _, byUser in
@@ -70,21 +72,14 @@ struct DeviceMap: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            VStack(alignment: .trailing, spacing: 8) {
-                Button("My Location", systemImage: camera.followsUserLocation ? "location.fill" : "location") {
-                    centerOnUser()
+            if currentMarker != nil {
+                Button(following ? "Stop Following" : "Follow", systemImage: following ? "location.fill" : "location") {
+                    following.toggle()
+                    if following { followMarker() }
                 }
-                .buttonStyle(.glass)
-                .accessibilityHint("Centers the map on your iPhone")
-                if currentMarker != nil {
-                    Button(following ? "Stop Following" : "Follow", systemImage: following ? "location.fill" : "location") {
-                        following.toggle()
-                        if following { followMarker() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
+                .buttonStyle(.borderedProminent)
+                .padding()
             }
-            .padding()
         }
         .safeAreaInset(edge: .bottom) {
             if let detail {
@@ -97,11 +92,13 @@ struct DeviceMap: View {
                 }
             }
         }
-        .alert("Location Access Unavailable", isPresented: $showLocationSettings) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Check Location Services in Settings to center the map on your iPhone.")
+        .onChange(of: recenterRequest) { _, _ in
+            if selected { centerOnUser() }
         }
+        .onChange(of: selected) { _, selected in
+            if !selected { location.cancelFix() }
+        }
+        .onDisappear { location.cancelFix() }
         .accessibilityActions {
             ForEach(data.drawingOrder.filter { $0.kind == "circle" || $0.kind == "polygon" }) { area in
                 Button(area.label ?? "Map area") { detailID = area.id }
@@ -109,9 +106,7 @@ struct DeviceMap: View {
         }
         .task(id: active) {
             guard active else { return }
-            if locationManager.authorizationStatus == .notDetermined {
-                locationManager.requestWhenInUseAuthorization()
-            }
+            location.requestPermission()
             await loadMap()
         }
     }
@@ -150,18 +145,16 @@ struct DeviceMap: View {
     }
 
     private func centerOnUser() {
-        switch locationManager.authorizationStatus {
-        case .denied, .restricted:
-            showLocationSettings = true
-            return
-        case .notDetermined:
-            locationManager.requestWhenInUseAuthorization()
-        default:
-            break
+        location.requestFix { coordinate in
+            following = false
+            cameraInitialized = true
+            let current = visibleCamera
+            let centered = MapCamera(centerCoordinate: coordinate, distance: current?.distance ?? 1_500,
+                                     heading: current?.heading ?? 0, pitch: current?.pitch ?? 0)
+            withAnimation(.easeInOut(duration: 0.3)) {
+                camera = .camera(centered)
+            }
         }
-        following = false
-        cameraInitialized = true
-        camera = .userLocation(fallback: camera.fallbackPosition ?? camera)
     }
 
     private func followMarker() {
@@ -263,6 +256,73 @@ struct DeviceMap: View {
         } while pages.cursor != nil
         guard let revision else { throw LinkError.malformed }
         try data.apply(revision: revision, objects: upserts, removed: removed, reset: reset)
+    }
+}
+
+@MainActor
+private final class MapLocation: NSObject, @preconcurrency CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private var onFix: ((CLLocationCoordinate2D) -> Void)?
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+    }
+
+    func requestPermission() {
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+    }
+
+    func requestFix(_ receive: @escaping (CLLocationCoordinate2D) -> Void) {
+        switch manager.authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse:
+            if let fix = manager.location, fix.horizontalAccuracy >= 0,
+               abs(fix.timestamp.timeIntervalSinceNow) < 10 {
+                cancelFix()
+                receive(fix.coordinate)
+            } else {
+                let needsRequest = onFix == nil
+                onFix = receive
+                if needsRequest { manager.requestLocation() }
+            }
+        case .notDetermined:
+            onFix = receive
+            requestPermission()
+        default:
+            break
+        }
+    }
+
+    func cancelFix() {
+        onFix = nil
+        manager.stopUpdatingLocation()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard onFix != nil else { return }
+        switch manager.authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse:
+            manager.requestLocation()
+        case .denied, .restricted:
+            onFix = nil
+        default:
+            break
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let receive = onFix
+        onFix = nil
+        if let fix = locations.last(where: { $0.horizontalAccuracy >= 0 }) {
+            receive?(fix.coordinate)
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        onFix = nil
     }
 }
 
