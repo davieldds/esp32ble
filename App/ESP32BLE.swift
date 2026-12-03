@@ -485,6 +485,14 @@ private struct ElementRow: View {
                     bluetooth.updateDraft(item.numericValue(clamped(number - step, to: range)), for: item)
                 }
             } else { LabeledContent(item.label, value: "Unavailable") }
+        case "toggle" where item.kind == "live":
+            if case let .toggle(isOn) = bluetooth.values[item.id] {
+                Toggle(item.label, isOn: Binding(get: { isOn }, set: { next in
+                    Task { await bluetooth.setLive(item, value: .toggle(next)) }
+                }))
+            } else {
+                LabeledContent(item.label, value: "Unavailable")
+            }
         case "toggle":
             Toggle(item.label, isOn: Binding(get: { value == .toggle(true) },
                                              set: { bluetooth.updateDraft(.toggle($0), for: item) }))

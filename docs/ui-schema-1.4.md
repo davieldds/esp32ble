@@ -114,3 +114,20 @@ On failure, the app sends `agps.location_error` and expects the same empty resul
 ```
 
 Keep the pending location sequence separate from any ephemeris download. Expire it after 60 seconds or on disconnect and continue ordinary GPS acquisition if the request fails or receives no reply. Enable the trigger after installing an app build that supports this event. Older app builds can disconnect when they receive it.
+
+## Runtime toggle
+
+Declare a boolean switch with `kind: "live"` and `type: "toggle"`. Its state comes from `status.get`. A missing, null, or non-boolean value makes the switch unavailable. An optional `refresh_interval_ms` keeps the switch synchronized while its section is open.
+
+```json
+{"id":"sending_paused","kind":"live","type":"toggle","label":"Pause sending packets","refresh_interval_ms":3000}
+{"v":1,"id":60,"result":{"values":{"sending_paused":false}}}
+{"v":1,"id":61,"method":"control.set","params":{"control":"sending_paused","value":true}}
+{"v":1,"id":61,"result":{"value":true}}
+```
+
+A tap sends `control.set` immediately with a JSON boolean. The switch displays the last confirmed state until the tracker returns its authoritative boolean. A rejected request leaves that state in place and shows the device error. The toggle creates no settings draft, sends no `config.patch`, and requires no Save. Existing live sliders continue to send numeric values on release.
+
+For packet pause, store the flag in RAM, check it on the packet-sending path, and preserve it across BLE disconnects. Initialize it to false at reboot. Validate owner authorization, visibility/enabled state, control ID, and the boolean type before applying the value. Treat repeated writes to the same value as idempotent and return the actual state. Remove the old saved pause control from the descriptor and change the descriptor revision.
+
+A runtime toggle requires a 1.4 descriptor and ESP32BLE build 15 or later. Older builds can reject a descriptor containing this control. Use `ui_state` for switch availability and `status.get` for its value.

@@ -1044,6 +1044,10 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             let result: LiveResult = try await request("control.set", LiveParameters(control: item.id, value: value),
                                                        check: { self.isAvailable(item.id) })
             try checkSession(session, cancel: false)
+            if item.type == "toggle" {
+                guard case .toggle = result.value else { throw LinkError.malformed }
+                stale.remove(item.id)
+            }
             values[item.id] = result.value
         } catch is CancellationError {
             return

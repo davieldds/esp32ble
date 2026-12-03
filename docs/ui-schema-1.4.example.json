@@ -37,11 +37,18 @@
                   "max_length": 67
                 }
               ]
+            },
+            {
+              "id": "sending_paused",
+              "kind": "live",
+              "type": "toggle",
+              "label": "Pause sending packets",
+              "refresh_interval_ms": 3000
             }
           ]
         }
       ]
     }
   ],
-  "revision": "coFQkEP_kM8YL5qovlmzbA"
+  "revision": "4Ma9T9nQ-z0abYTsUHQqOA"
 }

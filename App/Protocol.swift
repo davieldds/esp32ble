@@ -70,7 +70,7 @@ struct Item: Codable, Identifiable {
         case "setting":
             ["text", "multiline", "integer", "decimal", "toggle", "choice",
              "slider", "stepper"].contains(type ?? "")
-        case "live": type == "slider"
+        case "live": type == "slider" || type == "toggle"
         case "chart": ["line", "area", "point", "bar"].contains(mark ?? "")
         default: false
         }
@@ -279,6 +279,9 @@ struct Descriptor {
                     }
                     for item in group.allItems {
                         try register(item.id)
+                        if item.kind == "live", item.type == "toggle", header.schemaMinor < 4 {
+                            throw LinkError.unsupportedContent("Runtime toggles require UI schema 1.4.")
+                        }
                         if item.isSupported && item.valid { continue }
                         guard item.maySkip else {
                             throw LinkError.unsupportedContent("Unsupported or invalid control: \(item.label)")

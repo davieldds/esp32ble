@@ -79,7 +79,7 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGNING_ALLOWED = NO;
-                CURRENT_PROJECT_VERSION = 14;
+                CURRENT_PROJECT_VERSION = 15;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = ESP32BLE;
                 INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to and control your ESP32 devices.";
