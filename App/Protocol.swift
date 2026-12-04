@@ -70,7 +70,7 @@ struct Item: Codable, Identifiable {
         case "setting":
             ["text", "multiline", "integer", "decimal", "toggle", "choice",
              "slider", "stepper"].contains(type ?? "")
-        case "live": type == "slider" || type == "toggle"
+        case "live": ["slider", "toggle", "choice"].contains(type ?? "")
         case "chart": ["line", "area", "point", "bar"].contains(mark ?? "")
         default: false
         }
@@ -98,7 +98,7 @@ struct Item: Codable, Identifiable {
             return type != "stepper" || step != nil
         case "gauge", "progress":
             return range != nil
-        case "choice" where kind == "setting":
+        case "choice" where kind == "setting" || kind == "live":
             guard let choices, !choices.isEmpty, Set(choices).count == choices.count else { return false }
             return choices.allSatisfy { switch $0 { case .text, .integer: true; default: false } }
         default: return true
@@ -279,8 +279,9 @@ struct Descriptor {
                     }
                     for item in group.allItems {
                         try register(item.id)
-                        if item.kind == "live", item.type == "toggle", header.schemaMinor < 4 {
-                            throw LinkError.unsupportedContent("Runtime toggles require UI schema 1.4.")
+                        if item.kind == "live", header.schemaMinor < 4,
+                           item.type == "toggle" || item.type == "choice" {
+                            throw LinkError.unsupportedContent("Runtime toggles and choices require UI schema 1.4.")
                         }
                         if item.isSupported && item.valid { continue }
                         guard item.maySkip else {

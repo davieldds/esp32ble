@@ -44,11 +44,22 @@
               "type": "toggle",
               "label": "Pause sending packets",
               "refresh_interval_ms": 3000
+            },
+            {
+              "id": "unpause_after",
+              "kind": "live",
+              "type": "choice",
+              "label": "Unpause after",
+              "choices": [
+                "5 minutes",
+                "15 minutes",
+                "Until resumed"
+              ]
             }
           ]
         }
       ]
     }
   ],
-  "revision": "4Ma9T9nQ-z0abYTsUHQqOA"
+  "revision": "zX0wKwmVuczZuKYogE42Bw"
 }

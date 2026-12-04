@@ -1047,6 +1047,9 @@ final class Bluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @prec
             if item.type == "toggle" {
                 guard case .toggle = result.value else { throw LinkError.malformed }
                 stale.remove(item.id)
+            } else if item.type == "choice" {
+                guard item.choices?.contains(result.value) == true else { throw LinkError.malformed }
+                stale.remove(item.id)
             }
             values[item.id] = result.value
         } catch is CancellationError {

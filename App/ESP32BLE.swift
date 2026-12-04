@@ -106,13 +106,13 @@ private struct DeviceScreen: View {
     @ViewBuilder var body: some View {
         let message = bluetooth.messages.first
         let isMap = selectedTab?.map != nil
-        deviceContent
+        DeviceMessageLayer(message: message, hasTabBar: selectedTab != nil,
+                           dismiss: { bluetooth.dismissMessage($0) }, content: deviceContent)
             .navigationTitle(isMap ? "" : (bluetooth.descriptor?.name ?? name))
             #if os(iOS)
-            .navigationBarTitleDisplayMode(isMap ? .inline : .large)
+            .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar { deviceToolbar(isMap: isMap) }
-            // Keep the announcement and timer with the device screen across tab switches.
             .task(id: message?.id) {
                 guard let message else { return }
                 AccessibilityNotification.Announcement(
@@ -157,47 +157,34 @@ private struct DeviceScreen: View {
 
     @ViewBuilder private var deviceContent: some View {
         if let problem = bluetooth.problem {
-            pageWithMessage {
-                ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
-                                       description: Text(problem))
-            }
+            ContentUnavailableView("Unable to Open Device", systemImage: "exclamationmark.circle",
+                                   description: Text(problem))
         } else if let descriptor = bluetooth.descriptor, let selected = selectedTab?.id {
             TabView(selection: Binding(get: { selected }, set: { selection = $0 })) {
                 ForEach(descriptor.tabs) { tab in
                     Tab(tab.label, systemImage: deviceSymbol(tab.symbol, fallback: tab.map == nil ? "list.bullet" : "map"),
                         value: tab.id) {
-                        pageWithMessage(active: selected == tab.id) {
-                            if let map = tab.map {
-                                DeviceMap(bluetooth: bluetooth, tab: tab, definition: map,
-                                          selected: selected == tab.id, recenterRequest: recenterRequest)
-                            } else {
-                                ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
-                                           omissions: descriptor.omissions)
-                            }
+                        if let map = tab.map {
+                            DeviceMap(bluetooth: bluetooth, tab: tab, definition: map,
+                                      selected: selected == tab.id, recenterRequest: recenterRequest)
+                        } else {
+                            ContentTab(bluetooth: bluetooth, tab: tab, selected: selected == tab.id,
+                                       omissions: descriptor.omissions)
                         }
                     }
                 }
             }
         } else {
-            pageWithMessage {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text(bluetooth.connectionStatus)
-                    if let failure = bluetooth.connectionFailure {
-                        Text(failure).font(.footnote).foregroundStyle(.secondary)
-                    }
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(bluetooth.connectionStatus)
+                if let failure = bluetooth.connectionFailure {
+                    Text(failure).font(.footnote).foregroundStyle(.secondary)
                 }
-                .multilineTextAlignment(.center)
-                .padding()
             }
+            .multilineTextAlignment(.center)
+            .padding()
         }
-    }
-
-    private func pageWithMessage<Content: View>(active: Bool = true,
-                                               @ViewBuilder content: () -> Content) -> some View {
-        let message = active ? bluetooth.messages.first : nil
-        return DeviceMessageLayer(message: message, dismiss: { bluetooth.dismissMessage($0) },
-                                  content: content())
     }
 
     private var validDraft: Bool {
@@ -208,6 +195,7 @@ private struct DeviceScreen: View {
 
 private struct DeviceMessageLayer<Content: View>: View {
     let message: OverlayMessage?
+    let hasTabBar: Bool
     let dismiss: (UUID) -> Void
     let content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -224,7 +212,7 @@ private struct DeviceMessageLayer<Content: View>: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, 12)
+            .padding(.bottom, hasTabBar ? 76 : 12)
             .animation(.easeInOut(duration: reduceMotion ? 0.15 : 0.25), value: message?.id)
             .zIndex(1)
         }
@@ -394,9 +382,13 @@ private struct ElementRow: View {
             case "action" where item.inputs?.isEmpty == false:
                 ActionInputForm(bluetooth: bluetooth, item: item, canSubmit: canEdit)
             case "action":
-                Button(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle")) {
+                Button {
                     Task { await bluetooth.invoke(item.label, parameters: ActionParameters(action: item.id)) }
+                } label: {
+                    Label(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle"))
+                        .foregroundStyle(bluetooth.isAvailable(item.id) ? Color.accentColor : Color.secondary)
                 }
+                .buttonStyle(.plain)
                 .disabled(!canEdit)
             case "chart":
                 HistoryChart(bluetooth: bluetooth, item: item, selected: selected)
@@ -498,10 +490,23 @@ private struct ElementRow: View {
                                              set: { bluetooth.updateDraft(.toggle($0), for: item) }))
         case "choice":
             let choices = item.choices ?? []
-            Picker(item.label, selection: Binding(get: { value }, set: { bluetooth.updateDraft($0, for: item) })) {
-                if !choices.contains(value) { Text("Select…").tag(value) }
-                ForEach(choices, id: \.self) { choice in
-                    Text(display(choice, unit: item.unit)).tag(choice)
+            let live = item.kind == "live"
+            let current = live ? bluetooth.values[item.id] ?? .null : value
+            if live && !choices.contains(current) {
+                LabeledContent(item.label, value: "Unavailable")
+            } else {
+                Picker(item.label, selection: Binding(get: { current }, set: { next in
+                    if live {
+                        guard next != current else { return }
+                        Task { await bluetooth.setLive(item, value: next) }
+                    } else {
+                        bluetooth.updateDraft(next, for: item)
+                    }
+                })) {
+                    if !choices.contains(current) { Text("Select…").tag(current) }
+                    ForEach(choices, id: \.self) { choice in
+                        Text(display(choice, unit: item.unit)).tag(choice)
+                    }
                 }
             }
         case "integer", "decimal":
@@ -564,10 +569,13 @@ private struct ActionInputForm: View {
                 }
             }
 
-            Button(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle")) {
+            Button {
                 submit()
+            } label: {
+                Label(item.label, systemImage: deviceSymbol(item.symbol, fallback: "play.circle"))
+                    .foregroundStyle(bluetooth.isAvailable(item.id) ? Color.accentColor : Color.secondary)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .disabled(!canSubmit)
         }
     }

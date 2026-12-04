@@ -423,7 +423,7 @@
               "const": "live"
             },
             "type": {
-              "enum": ["slider", "toggle"]
+              "enum": ["slider", "toggle", "choice"]
             }
           },
           "required": [
@@ -511,7 +511,7 @@
           "if": {
             "properties": {
               "kind": {
-                "const": "setting"
+                "enum": ["setting", "live"]
               },
               "type": {
                 "const": "choice"
