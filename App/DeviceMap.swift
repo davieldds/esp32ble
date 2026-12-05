@@ -119,13 +119,15 @@ struct DeviceMap: View {
                 .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
         case "circle":
             if let center = object.coordinate, let radius = object.radiusMeters {
-                MapCircle(center: center.location, radius: radius).foregroundStyle(tint.opacity(0.24))
-                MapCircle(center: center.location, radius: radius).stroke(tint, lineWidth: 2)
+                MapCircle(center: center.location, radius: radius)
+                    .foregroundStyle(tint.opacity(0.24))
+                    .stroke(tint, lineWidth: 2)
             }
         case "polygon":
             let points = (object.coordinates ?? []).map(\.location)
-            MapPolygon(coordinates: points).foregroundStyle(tint.opacity(0.24))
-            MapPolygon(coordinates: points).stroke(tint, lineWidth: 2)
+            MapPolygon(coordinates: points)
+                .foregroundStyle(tint.opacity(0.24))
+                .stroke(tint, lineWidth: 2)
         default: EmptyMapContent()
         }
     }
